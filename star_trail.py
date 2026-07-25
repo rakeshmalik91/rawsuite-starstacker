@@ -22,8 +22,15 @@ from star_trail_core.constants import (
 )
 
 if __name__ == "__main__":
+    # If launched with no arguments or --gui flag, launch the Desktop GUI
+    if len(sys.argv) == 1 or "--gui" in sys.argv:
+        from gui import main as launch_gui
+        launch_gui()
+        sys.exit(0)
+
     parser = argparse.ArgumentParser(description="Stack ARW files into a star trail image.")
-    parser.add_argument("src_dir", help="Directory containing ARW files")
+    parser.add_argument("src_dir", nargs="?", help="Directory containing ARW/image files")
+    parser.add_argument("--gui", action="store_true", help="Launch desktop GUI interface")
     parser.add_argument("-o", "--output", help="Output JPG filename (default: star_trail.jpg or relative to data/)")
     parser.add_argument("--limit", type=int, default=0, help="Limit number of files to process")
     parser.add_argument("--save-jpg", action="store_true", help="For ARW inputs, save converted frames to a separate folder")
@@ -44,6 +51,10 @@ if __name__ == "__main__":
     
     args = parser.parse_args()
     
+    if not args.src_dir:
+        parser.print_help()
+        sys.exit(1)
+        
     # Process brightness limit
     try:
         brightness_limit = float(args.brightness_limit)

@@ -79,16 +79,20 @@ def process_single_frame(idx, filename, src_dir, export_dir, correction, bright=
         print(f"\nError processing {filename}: {e}")
         return idx, None
 
-def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False, save_jpg=False, save_steps=False, bright=1.0, threads=None, star_stabilize=False, ground_stabilize=False, smooth_radius=None, brightness_limit=DEFAULT_BRIGHTNESS_LIMIT, max_rotation=DEFAULT_MAX_ROTATION, motion_width=DEFAULT_MOTION_WIDTH, video_mode=None, fps=30, video_width=3840):
+def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False, save_jpg=False, save_steps=False, bright=1.0, threads=None, star_stabilize=False, ground_stabilize=False, smooth_radius=None, brightness_limit=DEFAULT_BRIGHTNESS_LIMIT, max_rotation=DEFAULT_MAX_ROTATION, motion_width=DEFAULT_MOTION_WIDTH, video_mode=None, fps=30, video_width=3840, progress_callback=None, step_callback=None, cancel_check=None):
     if not os.path.exists(src_dir):
-        print(f"Error: Directory not found: {src_dir}")
+        msg = f"Error: Directory not found: {src_dir}"
+        print(msg)
+        if progress_callback: progress_callback("Error", 0, 0, msg)
         return
 
     # Discovery
     extensions = ('.arw', '.jpg', '.jpeg', '.png', '.tif', '.tiff')
     files = sorted([f for f in os.listdir(src_dir) if f.lower().endswith(extensions)])
     if not files:
-        print(f"No compatible images found in {src_dir}")
+        msg = f"No compatible images found in {src_dir}"
+        print(msg)
+        if progress_callback: progress_callback("Error", 0, 0, msg)
         return
 
     # Prepare JPG export directory if requested
@@ -106,6 +110,8 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
     # --- PHASE 1: Brightness Filtering ---
     if brightness_limit != 1.0:
         print(f"Phase 1: Filtering overexposed frames (mode: {brightness_limit})...")
+        if progress_callback:
+            progress_callback("Phase 1: Brightness Filtering", 0, len(files), "Starting brightness analysis...")
         valid_files = []
         ignored_files = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as filter_executor:
@@ -115,6 +121,9 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
             results_map = {}
             bright_start_time = time.time()
             for i, future in enumerate(concurrent.futures.as_completed(futures)):
+                if cancel_check and cancel_check():
+                    print("\n[!] Processing cancelled by user.")
+                    return
                 fname = futures[future]
                 try:
                     b = future.result()
@@ -127,6 +136,8 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
                 rem = avg * (len(files) - (i + 1))
                 progress_msg = f"Analysing brightness: {i+1}/{len(files)}"
                 print(f"\r{progress_msg:<40} ({format_time(elapsed)} elapsed, ~{format_time(rem)} left)", end="", flush=True)
+                if progress_callback:
+                    progress_callback("Phase 1: Brightness Filtering", i + 1, len(files), f"{progress_msg} ({format_time(elapsed)} elapsed, ~{format_time(rem)} left)")
             
             print() # Clear progress line
             
@@ -156,13 +167,30 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
                     ignored_files.append(f)
                     print(f"[-] Ignoring {f} (brightness {b:.3f} > threshold {thresh:.3f})")
         
+        p1_data = {
+            "files": list(files),
+            "brightness_map": dict(results_map) if 'results_map' in locals() and results_map else {},
+            "threshold": float(thresh) if 'thresh' in locals() and isinstance(thresh, (int, float)) else 1.0,
+            "ignored_files": list(ignored_files)
+        }
         if len(ignored_files) > 0:
             print(f"[*] Filtered out {len(ignored_files)} frames.")
+            if progress_callback:
+                try:
+                    progress_callback("Phase 1: Brightness Filtering Complete", len(valid_files), len(files), f"Filtered out {len(ignored_files)} frames", ignored_files=ignored_files, analytics={"phase": 1, **p1_data})
+                except TypeError:
+                    progress_callback("Phase 1: Brightness Filtering Complete", len(valid_files), len(files), f"Filtered out {len(ignored_files)} frames")
             files = valid_files
             total_files = len(files)
             if total_files == 0:
                 print("Error: No files remaining after filtering.")
                 return 
+        else:
+            if progress_callback:
+                try:
+                    progress_callback("Phase 1: Brightness Filtering Complete", len(valid_files), len(files), "All frames passed brightness check", ignored_files=[], analytics={"phase": 1, **p1_data})
+                except TypeError:
+                    progress_callback("Phase 1: Brightness Filtering Complete", len(valid_files), len(files), "All frames passed brightness check")
     else:
         print("Phase 1: Brightness Filtering [Skipped]")
 
@@ -194,6 +222,9 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
         saved_scale = None  # scale factor for full->small
         
         for idx in range(total_files):
+            if cancel_check and cancel_check():
+                print("\n[!] Processing cancelled by user.")
+                return
             filename = files[idx]
             path = os.path.join(src_dir, filename)
             
@@ -205,6 +236,8 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
             rem = avg * (total_files - (idx + 1))
             progress_msg = f"Analysing jitter: {idx+1}/{total_files}"
             print(f"\r{progress_msg:<40} ({format_time(elapsed)} elapsed, ~{format_time(rem)} left)", end="", flush=True)
+            if progress_callback:
+                progress_callback("Phase 2: Motion Capture", idx + 1, total_files, f"{progress_msg} ({format_time(elapsed)} elapsed, ~{format_time(rem)} left)")
             
             plate = None
             if filename.lower().endswith('.arw'):
@@ -385,6 +418,22 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
                 print(f"    -> Using translation-only (rotation does NOT improve alignment)")
                 corrections = [(dtx, dty) for dtx, dty in corr_translate]
             
+            p2_data = {
+                "files": list(files),
+                "raw_x": (x_vals / saved_scale).tolist() if 'x_vals' in locals() and x_vals is not None and 'saved_scale' in locals() and saved_scale else [],
+                "raw_y": (y_vals / saved_scale).tolist() if 'y_vals' in locals() and y_vals is not None and 'saved_scale' in locals() and saved_scale else [],
+                "smooth_x": (x_guide / saved_scale).tolist() if 'x_guide' in locals() and x_guide is not None and 'saved_scale' in locals() and saved_scale else [],
+                "smooth_y": (y_guide / saved_scale).tolist() if 'y_guide' in locals() and y_guide is not None and 'saved_scale' in locals() and saved_scale else [],
+                "raw_rot": np.rad2deg(a_vals).tolist() if 'a_vals' in locals() and a_vals is not None else [],
+                "smooth_rot": np.rad2deg(a_guide).tolist() if 'a_guide' in locals() and a_guide is not None else [],
+                "use_rotation": use_rotation if 'use_rotation' in locals() else False
+            }
+            if progress_callback:
+                try:
+                    progress_callback("Phase 2: Motion Capture Complete", total_files, total_files, f"Motion capture complete. {smoothing_msg}", analytics={"phase": 2, **p2_data})
+                except TypeError:
+                    progress_callback("Phase 2: Motion Capture Complete", total_files, total_files, f"Motion capture complete. {smoothing_msg}")
+
             # Free memory
             del gray_frames
         
@@ -414,6 +463,11 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
         results_iterator = futures if video_mode else concurrent.futures.as_completed(futures)
         
         for i, future in enumerate(results_iterator):
+            if cancel_check and cancel_check():
+                print("\n[!] Processing cancelled by user.")
+                if video_writer:
+                    video_writer.release()
+                return
             f_idx, rgb = future.result()
             
             if rgb is not None:
@@ -446,6 +500,12 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
                 else:
                     np.maximum(stacked_image, rgb, out=stacked_image)
                 
+                if step_callback and stacked_image is not None:
+                    try:
+                        step_callback(stacked_image)
+                    except Exception:
+                        pass
+                
                 if video_writer and video_writer.isOpened():
                     source_frame = stacked_image if video_mode == 'trail' else rgb
                     
@@ -458,7 +518,7 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
                         
                     video_writer.write(cv2.cvtColor(frame_v, cv2.COLOR_RGB2BGR))
                 
-                if save_steps:
+                if save_steps and ((i + 1) % 5 == 0 or (i + 1) == total_files):
                     Image.fromarray(stacked_image).save(output_path, "JPEG", quality=90)
             
             progress = f"[{i+1}/{total_files}] Combined: {files[f_idx]}"
@@ -466,6 +526,8 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
             avg = elapsed / (i+1)
             rem = avg * (total_files - (i+1))
             print(f"\r{progress[:80]:<80} ({format_time(elapsed)} elapsed, ~{format_time(rem)} left)", end="", flush=True)
+            if progress_callback:
+                progress_callback("Phase 3: Parallel Stacking", i + 1, total_files, f"{progress} ({format_time(elapsed)} elapsed, ~{format_time(rem)} left)")
 
     if video_writer:
         video_writer.release()

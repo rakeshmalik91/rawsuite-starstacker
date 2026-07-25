@@ -22,7 +22,21 @@ pip install -r requirements.txt
 
 ## Usage
 
-### Basic Stacking
+### Desktop GUI App
+Launch the interactive dark-themed desktop app with full drag-and-drop support, real-time live previewing, and visual settings controls:
+
+![Star Trail Stacker Desktop GUI](media/ss1.jpg)
+
+```bash
+python gui.py
+# or
+python star_trail.py --gui
+```
+- **Drag & Drop**: Drag image folders directly into the app window.
+- **Live Preview**: Watch the star trail stack build in real time.
+- **Full Control**: Interactively adjust Ground/Star Stabilization, Brightness Boost, Rotation limits, and Video export settings.
+
+### Basic CLI Stacking
 ```bash
 python star_trail.py "path/to/frames"
 ```
