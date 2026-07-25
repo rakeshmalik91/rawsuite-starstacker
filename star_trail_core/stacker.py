@@ -7,6 +7,8 @@ import rawpy
 import cv2
 from PIL import Image, ImageOps
 
+from datetime import datetime
+
 from .constants import (
     EXIFTOOL_PATH,
     SUFFIX_STAR_LOCKED,
@@ -28,33 +30,20 @@ from .constants import (
 
 from .utils import (
     format_time,
-    smooth_curve,
     get_exif_timestamps,
+    smooth_curve,
     smooth_curve_time_aware,
     get_brightness,
     get_default_output,
 )
-
-from .motion import (
-    get_brightest_star,
-    track_star_patch,
-    compose_affine,
-    estimate_ground_motion,
-)
+from .motion import estimate_ground_motion, compose_affine, get_brightest_star, track_star_patch
 
 def process_single_frame(idx, filename, src_dir, export_dir, correction, bright=1.0):
-    """
-    Worker function. Applies sub-pixel translation or perspective correction.
-    """
     path = os.path.join(src_dir, filename)
     try:
-        rgb = None
         if filename.lower().endswith('.arw'):
             with rawpy.imread(path) as raw:
-                rgb = raw.postprocess(use_camera_wb=True, bright=bright, no_auto_bright=True)
-            if export_dir:
-                frame_jpg_path = os.path.join(export_dir, os.path.splitext(filename)[0] + ".jpg")
-                Image.fromarray(rgb).save(frame_jpg_path, "JPEG", quality=95)
+                rgb = raw.postprocess(use_camera_wb=True, half_size=False, no_auto_bright=True)
         else:
             with Image.open(path) as img:
                 img = ImageOps.exif_transpose(img)
@@ -69,17 +58,25 @@ def process_single_frame(idx, filename, src_dir, export_dir, correction, bright=
                         rgb = cv2.warpPerspective(rgb, correction, (w_f, h_f))
                     elif correction.shape == (2, 3):
                         rgb = cv2.warpAffine(rgb, correction, (w_f, h_f))
-                else:
-                    # Tuple or list of (dx, dy)
+                elif isinstance(correction, (tuple, list)) and len(correction) == 2:
                     dx, dy = correction[0], correction[1]
                     M = np.float32([[1, 0, dx], [0, 1, dy]])
                     rgb = cv2.warpAffine(rgb, M, (w_f, h_f))
+
+            if bright != 1.0:
+                rgb = np.clip(rgb.astype(np.float32) * bright, 0, 255).astype(np.uint8)
+
+            if export_dir:
+                base_name = os.path.splitext(filename)[0]
+                jpg_out = os.path.join(export_dir, f"{base_name}.jpg")
+                Image.fromarray(rgb).save(jpg_out, quality=95)
+
         return idx, rgb
     except Exception as e:
         print(f"\nError processing {filename}: {e}")
         return idx, None
 
-def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False, save_jpg=False, save_steps=False, bright=1.0, threads=None, star_stabilize=False, ground_stabilize=False, smooth_radius=None, brightness_limit=DEFAULT_BRIGHTNESS_LIMIT, max_rotation=DEFAULT_MAX_ROTATION, motion_width=DEFAULT_MOTION_WIDTH, video_mode=None, fps=30, video_width=3840, progress_callback=None, step_callback=None, cancel_check=None):
+def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False, save_jpg=False, save_steps=False, bright=1.0, threads=None, star_stabilize=False, ground_stabilize=False, ground_shear=False, smooth_radius=None, brightness_limit=DEFAULT_BRIGHTNESS_LIMIT, max_rotation=DEFAULT_MAX_ROTATION, motion_width=DEFAULT_MOTION_WIDTH, video_mode=None, fps=30, video_width=3840, progress_callback=None, step_callback=None, cancel_check=None):
     if not os.path.exists(src_dir):
         msg = f"Error: Directory not found: {src_dir}"
         print(msg)
@@ -137,7 +134,15 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
                 progress_msg = f"Analysing brightness: {i+1}/{len(files)}"
                 print(f"\r{progress_msg:<40} ({format_time(elapsed)} elapsed, ~{format_time(rem)} left)", end="", flush=True)
                 if progress_callback:
-                    progress_callback("Phase 1: Brightness Filtering", i + 1, len(files), f"{progress_msg} ({format_time(elapsed)} elapsed, ~{format_time(rem)} left)")
+                    p1_partial = {
+                        "phase": 1,
+                        "files": files[:i+1],
+                        "brightness_map": dict(results_map),
+                        "threshold": brightness_limit if isinstance(brightness_limit, (int, float)) else 1.0,
+                        "ignored_files": [],
+                        "is_partial": True
+                    }
+                    progress_callback("Phase 1: Brightness Filtering", i + 1, len(files), f"{progress_msg} ({format_time(elapsed)} elapsed, ~{format_time(rem)} left)", analytics=p1_partial)
             
             print() # Clear progress line
             
@@ -179,11 +184,12 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
                 try:
                     progress_callback("Phase 1: Brightness Filtering Complete", len(valid_files), len(files), f"Filtered out {len(ignored_files)} frames", ignored_files=ignored_files, analytics={"phase": 1, **p1_data})
                 except TypeError:
-                    progress_callback("Phase 1: Brightness Filtering Complete", len(valid_files), len(files), f"Filtered out {len(ignored_files)} frames")
+                    progress_callback("Phase 1: Brightness Filtering Complete", len(valid_files), len(files), f"Filtered out {len(ignored_files)} frames", ignored_files=ignored_files)
             files = valid_files
             total_files = len(files)
             if total_files == 0:
-                print("Error: No files remaining after filtering.")
+                print("Error: No frames left after brightness filtering.")
+                if progress_callback: progress_callback("Error", 0, 0, "No frames left after brightness filtering.")
                 return 
         else:
             if progress_callback:
@@ -196,15 +202,20 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
 
     if os.path.exists(output_path):
         if overwrite:
-            pass
+            print(f"Overwriting: {output_path}")
         elif skip:
             print(f"Skipping: {output_path} already exists.")
             return
         else:
-            response = input(f"[?] {output_path} already exists. Overwrite? (y/n): ").lower()
-            if response != 'y':
-                print("Aborting.")
-                return
+            base, ext = os.path.splitext(output_path)
+            timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+            new_path = f"{base}_{timestamp_str}{ext}"
+            counter = 1
+            while os.path.exists(new_path):
+                new_path = f"{base}_{timestamp_str}_{counter}{ext}"
+                counter += 1
+            print(f"[*] File already exists and overwrite is False. Output path resolved to: {new_path}")
+            output_path = new_path
 
     total_files = len(files)
     
@@ -215,7 +226,7 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
         timestamps = get_exif_timestamps(src_dir, files)
         
         # Step A: Capture relative frame-to-frame motion
-        rel_motions = [] # List of (dx, dy, dangle) relative per-frame
+        rel_motions = [] # List of (dx, dy, dangle, dshear)
         ref_plate = None
         gray_frames = []  # Save downscaled grays for validation
         
@@ -236,8 +247,6 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
             rem = avg * (total_files - (idx + 1))
             progress_msg = f"Analysing jitter: {idx+1}/{total_files}"
             print(f"\r{progress_msg:<40} ({format_time(elapsed)} elapsed, ~{format_time(rem)} left)", end="", flush=True)
-            if progress_callback:
-                progress_callback("Phase 2: Motion Capture", idx + 1, total_files, f"{progress_msg} ({format_time(elapsed)} elapsed, ~{format_time(rem)} left)")
             
             plate = None
             if filename.lower().endswith('.arw'):
@@ -259,54 +268,80 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
 
             if ref_plate is None:
                 ref_plate = gray
-                rel_motions.append((0.0, 0.0, 0.0))
+                rel_motions.append((0.0, 0.0, 0.0, 0.0))
                 if star_stabilize:
                     sx, sy = get_brightest_star(gray)
                     last_star_pos = (sx, sy)
             else:
                 if star_stabilize:
                     last_star_pos, _ = track_star_patch(ref_plate, gray, last_star_pos)
-                    rel_motions.append(last_star_pos)
+                    rel_motions.append((last_star_pos[0], last_star_pos[1], 0.0, 0.0))
                 elif ground_stabilize:
-                    dx, dy, dangle = estimate_ground_motion(ref_plate, gray, max_rotation_deg=max_rotation)
-                    rel_motions.append((dx, dy, dangle))
+                    dx, dy, dangle, dshear = estimate_ground_motion(ref_plate, gray, max_rotation_deg=max_rotation, enable_shear=ground_shear)
+                    rel_motions.append((dx, dy, dangle, dshear))
                 ref_plate = gray
             
             if ground_stabilize:
                 gray_frames.append(gray)
+
+            if progress_callback and (idx % 2 == 0 or idx == total_files - 1):
+                raw_x_p = [float(sum(m[0] for m in rel_motions[:k+1])) for k in range(len(rel_motions))]
+                raw_y_p = [float(sum(m[1] for m in rel_motions[:k+1])) for k in range(len(rel_motions))]
+                raw_rot_p = [float(np.rad2deg(sum(m[2] for m in rel_motions[:k+1]))) for k in range(len(rel_motions))]
+                raw_sh_p = [float(sum(m[3] for m in rel_motions[:k+1])) for k in range(len(rel_motions))]
+                
+                p2_partial = {
+                    "phase": 2,
+                    "files": files[:idx+1],
+                    "raw_x": (np.array(raw_x_p) / saved_scale).tolist() if saved_scale else raw_x_p,
+                    "raw_y": (np.array(raw_y_p) / saved_scale).tolist() if saved_scale else raw_y_p,
+                    "smooth_x": (np.array(raw_x_p) / saved_scale).tolist() if saved_scale else raw_x_p,
+                    "smooth_y": (np.array(raw_y_p) / saved_scale).tolist() if saved_scale else raw_y_p,
+                    "raw_rot": raw_rot_p,
+                    "smooth_rot": raw_rot_p,
+                    "raw_shear": raw_sh_p,
+                    "smooth_shear": raw_sh_p,
+                    "use_rotation": True,
+                    "is_partial": True
+                }
+                progress_callback("Phase 2: Motion Capture", idx + 1, total_files, f"{progress_msg} ({format_time(elapsed)} elapsed, ~{format_time(rem)} left)", analytics=p2_partial)
 
         # Step B: Build cumulative motion path
         motion_path = []
         if star_stabilize:
             motion_path = rel_motions
         else:
-            # Convert relative to numpy for median filtering
-            rel_np = np.array(rel_motions)
-            
-            # 3-point Median Filter to reject sudden spikes/outliers
+            rel_np = np.array([(m[0], m[1], m[2], m[3]) for m in rel_motions])
             clean_rel = rel_np.copy()
-            if len(clean_rel) > 2:
-                for i in range(1, len(clean_rel) - 1):
-                    clean_rel[i] = np.median(rel_np[i-1:i+2], axis=0)
+            if len(clean_rel) > 4:
+                # 5-frame median filter to reject outlier feature matching spikes
+                for i in range(len(clean_rel)):
+                    i_min = max(0, i - 2)
+                    i_max = min(len(clean_rel), i + 3)
+                    clean_rel[i, 2] = np.median(rel_np[i_min:i_max, 2])
+                    clean_rel[i, 3] = np.median(rel_np[i_min:i_max, 3])
             
-            # Simple cumulative sum to build absolute motion path
-            cum_x, cum_y, cum_a = 0.0, 0.0, 0.0
+            # Clamp per-frame relative rotation to max_rotation_deg
+            max_rot_rad = np.deg2rad(max_rotation) if max_rotation > 0 else np.deg2rad(1.0)
+            clean_rel[:, 2] = np.clip(clean_rel[:, 2], -max_rot_rad, max_rot_rad)
+
+            cum_x, cum_y, cum_a, cum_s = 0.0, 0.0, 0.0, 0.0
             for i in range(len(clean_rel)):
                 cum_x += clean_rel[i][0]
                 cum_y += clean_rel[i][1]
                 cum_a += clean_rel[i][2]
-                motion_path.append((cum_x, cum_y, cum_a))
+                cum_s += clean_rel[i][3]
+                motion_path.append((cum_x, cum_y, cum_a, cum_s))
 
-            # Diagnostic: show rotation stats
             angles_deg = np.array([p[2] for p in motion_path]) * (180.0 / np.pi)
             print(f"\n[*] Rotation stats: min={angles_deg.min():.4f}° max={angles_deg.max():.4f}° range={np.ptp(angles_deg):.4f}°")
 
-        
         # Step C: Smoothing
         rad = smooth_radius if smooth_radius is not None else max(DEFAULT_SMOOTH_MIN, int(total_files * DEFAULT_SMOOTH_FACTOR))
         x_vals = np.array([p[0] for p in motion_path])
         y_vals = np.array([p[1] for p in motion_path])
         a_vals = np.array([p[2] for p in motion_path]) if not star_stabilize else None
+        s_vals = np.array([p[3] for p in motion_path]) if not star_stabilize else None
         
         if timestamps is not None:
             x_guide = smooth_curve_time_aware(x_vals, timestamps, radius_frames=rad)
@@ -317,7 +352,7 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
             y_guide = smooth_curve(y_vals, radius=rad)
             smoothing_msg = f"Trail smoothed using radius={rad} (no EXIF time data)."
         
-        # Rotation guide: polynomial fit
+        # Rotation/Shear guide
         if a_vals is not None:
             if timestamps is not None:
                 t_axis = (timestamps - timestamps[0])
@@ -327,15 +362,16 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
                 t_norm = np.linspace(0, 1, len(a_vals))
             poly_coeffs = np.polyfit(t_norm, a_vals, deg=2)
             a_guide = np.polyval(poly_coeffs, t_norm)
+            s_guide = smooth_curve(s_vals, radius=rad) if ground_shear else None
         else:
             a_guide = None
-        
+            s_guide = None
+
         # Step D: Compute corrections and VALIDATE rotation
         if star_stabilize:
             for i in range(len(motion_path)):
                 corrections[i] = ((x_guide[i] - x_vals[i]) / scale, (y_guide[i] - y_vals[i]) / scale)
         else:
-            # Compute BOTH translation-only and translation+rotation corrections
             corr_translate = []
             corr_rotate = []
             center_full = (w_f / 2.0, h_f / 2.0)
@@ -345,48 +381,44 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
                 dtx = (x_guide[i] - x_vals[i]) / saved_scale
                 dty = (y_guide[i] - y_vals[i]) / saved_scale
                 da = a_guide[i] - a_vals[i] if a_vals is not None else 0.0
+                dsh = (s_guide[i] - s_vals[i]) if (ground_shear and s_guide is not None) else 0.0
                 
                 corr_translate.append((dtx, dty))
-                corr_rotate.append(compose_affine(dtx, dty, da, center=center_full))
+                corr_rotate.append(compose_affine(dtx, dty, da, shear=dsh, center=center_full))
             
             # Validate: measure ground alignment quality on sample frames
             ref_gray = gray_frames[0]
             h_s, w_s = ref_gray.shape
             y_cut = int(h_s * 0.6)
             ref_ground = ref_gray[y_cut:, :].astype(np.float32)
-            edge_w = w_s // 4  # 25% from each side
+            edge_w = w_s // 4
             
             sample_step = max(1, total_files // 10)
-            ssd_t_edge = 0.0
-            ssd_r_edge = 0.0
-            ssd_t_center = 0.0
-            ssd_r_center = 0.0
+            ssd_t_edge, ssd_r_edge = 0.0, 0.0
+            ssd_t_center, ssd_r_center = 0.0, 0.0
             n_samples = 0
             
             for idx in range(sample_step, total_files, sample_step):
                 frame = gray_frames[idx]
                 
-                # Apply translation-only (at small scale)
                 dtx_s = (x_guide[idx] - x_vals[idx])
                 dty_s = (y_guide[idx] - y_vals[idx])
                 M_t = np.float32([[1, 0, dtx_s], [0, 1, dty_s]])
                 corrected_t = cv2.warpAffine(frame, M_t, (w_s, h_s))
                 ground_t = corrected_t[y_cut:, :].astype(np.float32)
                 
-                # Apply translation+rotation (at small scale)
                 da = a_guide[idx] - a_vals[idx] if a_vals is not None else 0.0
-                M_r = compose_affine(dtx_s, dty_s, da, center=center_small)
+                dsh = (s_guide[idx] - s_vals[idx]) if (ground_shear and s_guide is not None) else 0.0
+                M_r = compose_affine(dtx_s, dty_s, da, shear=dsh, center=center_small)
                 corrected_r = cv2.warpAffine(frame, M_r, (w_s, h_s))
                 ground_r = corrected_r[y_cut:, :].astype(np.float32)
                 
                 diff_t = (ref_ground - ground_t) ** 2
                 diff_r = (ref_ground - ground_r) ** 2
                 
-                # Edge SSD (left + right 25%)
                 ssd_t_edge += np.mean(diff_t[:, :edge_w]) + np.mean(diff_t[:, -edge_w:])
                 ssd_r_edge += np.mean(diff_r[:, :edge_w]) + np.mean(diff_r[:, -edge_w:])
                 
-                # Center SSD (middle 50%)
                 ssd_t_center += np.mean(diff_t[:, edge_w:-edge_w])
                 ssd_r_center += np.mean(diff_r[:, edge_w:-edge_w])
                 
@@ -400,8 +432,7 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
             edge_imp = (1.0 - ssd_r_edge / ssd_t_edge) * 100 if ssd_t_edge > 0 else 0
             center_imp = (1.0 - ssd_r_center / ssd_t_center) * 100 if ssd_t_center > 0 else 0
             
-            # Use rotation if edges improve at all AND center doesn't get significantly worse
-            use_rotation = (ssd_r_edge < ssd_t_edge) and (ssd_r_center <= ssd_t_center * 1.01)
+            use_rotation = bool((ssd_r_edge < ssd_t_edge) and (ssd_r_center <= ssd_t_center * 1.01))
             
             rot_range_raw = np.rad2deg(a_vals.max() - a_vals.min())
             rot_range_guide = np.rad2deg(a_guide.max() - a_guide.min())
@@ -426,8 +457,23 @@ def stack_star_trails(src_dir, output_path, limit=0, overwrite=False, skip=False
                 "smooth_y": (y_guide / saved_scale).tolist() if 'y_guide' in locals() and y_guide is not None and 'saved_scale' in locals() and saved_scale else [],
                 "raw_rot": np.rad2deg(a_vals).tolist() if 'a_vals' in locals() and a_vals is not None else [],
                 "smooth_rot": np.rad2deg(a_guide).tolist() if 'a_guide' in locals() and a_guide is not None else [],
-                "use_rotation": use_rotation if 'use_rotation' in locals() else False
+                "raw_shear": s_vals.tolist() if 's_vals' in locals() and s_vals is not None else [],
+                "smooth_shear": s_guide.tolist() if 's_guide' in locals() and s_guide is not None else [],
+                "use_rotation": bool(use_rotation) if 'use_rotation' in locals() else False
             }
+            
+            # Save jitter_data.json to data/ directory for easy analysis
+            try:
+                import json
+                data_dir = os.path.abspath("data")
+                os.makedirs(data_dir, exist_ok=True)
+                json_path = os.path.join(data_dir, "jitter_data.json")
+                with open(json_path, "w") as jf:
+                    json.dump(p2_data, jf, indent=2)
+                print(f"[*] Motion jitter data saved to: {json_path}")
+            except Exception as ex:
+                print(f"[!] Warning: Could not save jitter_data.json: {ex}")
+
             if progress_callback:
                 try:
                     progress_callback("Phase 2: Motion Capture Complete", total_files, total_files, f"Motion capture complete. {smoothing_msg}", analytics={"phase": 2, **p2_data})

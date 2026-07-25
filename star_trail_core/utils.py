@@ -175,7 +175,7 @@ def get_brightness(path):
 
 def get_default_output(src_dir, is_star_locked=False, is_ground_locked=False, smooth_radius=None):
     """
-    Determines default output path. 
+    Determines default output path inside data/ directory. 
     """
     abs_src = os.path.abspath(src_dir)
     folder_name = os.path.basename(abs_src.rstrip(os.sep))
@@ -194,7 +194,6 @@ def get_default_output(src_dir, is_star_locked=False, is_ground_locked=False, sm
         
     filename = f"{folder_name}{suffix}.jpg"
     
-    parent = os.path.dirname(abs_src.rstrip(os.sep))
-    if os.path.basename(parent).lower() == "data":
-        return os.path.join(parent, filename)
-    return filename
+    data_dir = os.path.abspath("data")
+    os.makedirs(data_dir, exist_ok=True)
+    return os.path.join(data_dir, filename)

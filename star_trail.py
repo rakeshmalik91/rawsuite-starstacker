@@ -35,6 +35,7 @@ if __name__ == "__main__":
     parser.add_argument("--limit", type=int, default=0, help="Limit number of files to process")
     parser.add_argument("--save-jpg", action="store_true", help="For ARW inputs, save converted frames to a separate folder")
     parser.add_argument("--ground-stabilize", action="store_true", help="Remove high-frequency jitter using smoothed ground tracking")
+    parser.add_argument("--ground-shear", action="store_true", help="Enable optional minor shear compensation during ground stabilization")
     parser.add_argument("--star-stabilize", action="store_true", help="Rotate/Lock geometry around the brightest celestial point")
     parser.add_argument("--save-steps", action="store_true", help="Continuously update the output file after every frame")
     parser.add_argument("--bright", type=float, default=1.0, help="Brightness boost for the final stack (default: 1.0)")

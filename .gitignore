@@ -10,3 +10,8 @@ __pycache__/
 *.zip
 *.log
 .DS_Store
+
+# Motion jitter data
+jitter_data.json
+*_jitter.json
+data/*_jitter.json

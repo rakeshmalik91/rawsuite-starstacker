@@ -55,9 +55,14 @@ def decompose_affine(M, center=(0,0)):
     
     return tx_pure, ty_pure, angle, scale
 
-def compose_affine(tx, ty, angle, scale=1.0, center=(0,0)):
-    """Composes a 2x3 affine partial matrix from (tx, ty, angle, scale) relative to a pivot."""
+def compose_affine(tx, ty, angle, scale=1.0, shear=0.0, center=(0,0)):
+    """Composes a 2x3 affine matrix from (tx, ty, angle, scale, shear) relative to a pivot."""
     M = cv2.getRotationMatrix2D(center, np.rad2deg(angle), scale)
+    if shear != 0.0:
+        # Apply horizontal scale/shear factor (1 + shear) on X row centered at center[0]
+        M[0, 0] *= (1.0 + shear)
+        M[0, 1] *= (1.0 + shear)
+        M[0, 2] -= shear * center[0]
     M[0, 2] += tx
     M[1, 2] += ty
     return np.float32(M)
@@ -68,12 +73,12 @@ def to_3x3(m23):
 def from_3x3(m33):
     return m33[0:2, 0:3]
 
-def estimate_ground_motion(ref_gray, curr_gray, y_cut_ratio=0.6, max_rotation_deg=DEFAULT_MAX_ROTATION):
+def estimate_ground_motion(ref_gray, curr_gray, y_cut_ratio=0.6, max_rotation_deg=DEFAULT_MAX_ROTATION, enable_shear=False):
     """
-    Estimates ground motion (Translation + Rotation) between consecutive frames.
-    Uses Phase Correlation for robust sub-pixel translation, then ORB feature
-    matching with RANSAC for rotation detection (handles rotations of any size).
-    Returns (dx, dy, dangle) in content-movement convention.
+    Estimates ground motion (Translation + Rotation + Optional Horizontal Shear/Scale) between consecutive frames.
+    Uses Phase Correlation for sub-pixel translation. When enable_shear=True, measures differential
+    horizontal displacement between left and right ground regions to calculate horizontal shear factor.
+    Returns (dx, dy, dangle, dshear) in content-movement convention.
     """
     h, w = ref_gray.shape
     y_cut = int(h * y_cut_ratio)
@@ -86,11 +91,33 @@ def estimate_ground_motion(ref_gray, curr_gray, y_cut_ratio=0.6, max_rotation_de
     shift, _ = cv2.phaseCorrelate(ref_ground, curr_ground)
     dx, dy = shift[0], shift[1]
     dangle = 0.0
+    dshear = 0.0
     
-    # Feature-based rotation detection via ORB + RANSAC similarity transform
+    # Differential horizontal shift (shear/scale) calculation when enabled
+    if enable_shear and w >= 200:
+        try:
+            w_half = w // 2
+            ref_left = ref_ground[:, :w_half]
+            curr_left = curr_ground[:, :w_half]
+            ref_right = ref_ground[:, w_half:]
+            curr_right = curr_ground[:, w_half:]
+
+            shift_left, _ = cv2.phaseCorrelate(ref_left, curr_left)
+            shift_right, _ = cv2.phaseCorrelate(ref_right, curr_right)
+
+            dx_left = shift_left[0]
+            dx_right = shift_right[0]
+
+            # Differential horizontal scale factor across image width
+            raw_s = (dx_right - dx_left) / float(w)
+            if abs(raw_s) <= 0.05:  # Constrain minor shear factor to safe bounds
+                dshear = raw_s
+        except Exception:
+            pass
+
+    # Feature-based rotation detection via ORB + RANSAC
     if max_rotation_deg > 0:
         try:
-            # Convert to uint8 for ORB feature detection
             ref_u8 = cv2.normalize(ref_ground, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
             curr_u8 = cv2.normalize(curr_ground, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
             
@@ -108,19 +135,14 @@ def estimate_ground_motion(ref_gray, curr_gray, y_cut_ratio=0.6, max_rotation_de
                     src_pts = np.float32([kp1[m.queryIdx].pt for m in matches]).reshape(-1, 1, 2)
                     dst_pts = np.float32([kp2[m.trainIdx].pt for m in matches]).reshape(-1, 1, 2)
                     
-                    # Similarity transform (4 DOF: tx, ty, rotation, uniform scale)
-                    # Maps ref points to curr points (content-movement convention)
                     M, inliers = cv2.estimateAffinePartial2D(
                         src_pts, dst_pts, method=cv2.RANSAC, ransacReprojThreshold=3.0
                     )
-                    
-                    if M is not None:
-                        n_inliers = int(inliers.sum()) if inliers is not None else 0
-                        if n_inliers >= 4:
-                            angle = np.arctan2(M[1, 0], M[0, 0])
-                            if abs(angle) <= np.deg2rad(max_rotation_deg):
-                                dangle = angle
+                    if M is not None and inliers is not None and inliers.sum() >= 4:
+                        angle = np.arctan2(M[1, 0], M[0, 0])
+                        if abs(angle) <= np.deg2rad(max_rotation_deg):
+                            dangle = angle
         except Exception:
             pass  # Feature matching failed, use translation-only
     
-    return dx, dy, dangle
+    return dx, dy, dangle, dshear

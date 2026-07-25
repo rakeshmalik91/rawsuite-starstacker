@@ -233,7 +233,7 @@ class StarTrailGUI:
         opts_frame = tk.Frame(out_card, bg=CARD_BG)
         opts_frame.pack(fill="x", padx=12, pady=(4, 10))
 
-        self.overwrite_var = tk.BooleanVar(value=True)
+        self.overwrite_var = tk.BooleanVar(value=False)
         self.skip_var = tk.BooleanVar(value=False)
         self.save_steps_var = tk.BooleanVar(value=False)
         self.save_jpg_var = tk.BooleanVar(value=False)
@@ -260,10 +260,19 @@ class StarTrailGUI:
         )
         chk_ground.pack(anchor="w", padx=12, pady=2)
 
+        self.ground_shear_var = tk.BooleanVar(value=False)
+        chk_shear = tk.Checkbutton(
+            stab_card,
+            text="Enable Minor Shear Correction [Experimental]",
+            variable=self.ground_shear_var,
+            bg=CARD_BG, fg=TEXT_PRIMARY, selectcolor=INPUT_BG, activebackground=CARD_BG, activeforeground=TEXT_PRIMARY
+        )
+        chk_shear.pack(anchor="w", padx=24, pady=2)
+
         self.star_stab_var = tk.BooleanVar(value=False)
         chk_star = tk.Checkbutton(
             stab_card,
-            text="Star Stabilization (Lock celestial pivot - exp)",
+            text="Star Stabilization (Lock celestial pivot) [Experimental]",
             variable=self.star_stab_var,
             bg=CARD_BG, fg=TEXT_PRIMARY, selectcolor=INPUT_BG, activebackground=CARD_BG, activeforeground=TEXT_PRIMARY,
             command=self._on_stab_toggled
@@ -459,6 +468,15 @@ class StarTrailGUI:
         self.p1_graph_container = tk.Frame(self.tab_p1_graph, bg="#0D0E14")
         self.p1_graph_container.pack(fill="both", expand=True, padx=12, pady=(0, 8))
 
+        if HAS_MATPLOTLIB:
+            self.p1_fig = Figure(figsize=(8, 4.5), dpi=100, facecolor="#12141C")
+            self.p1_fig.subplots_adjust(left=0.08, right=0.95, top=0.90, bottom=0.12)
+            self.p1_ax = self.p1_fig.add_subplot(1, 1, 1)
+            self.p1_ax.set_facecolor("#1A1D28")
+            self.p1_canvas = FigureCanvasTkAgg(self.p1_fig, master=self.p1_graph_container)
+            self.p1_canvas_widget = self.p1_canvas.get_tk_widget()
+            self.p1_canvas_widget.pack(fill="both", expand=True)
+
         self.p1_graph_placeholder = tk.Label(
             self.p1_graph_container,
             text="☀️ Phase 1 Frame Brightness profile chart will appear here automatically during processing",
@@ -480,6 +498,18 @@ class StarTrailGUI:
         self.p2_graph_container = tk.Frame(self.tab_p2_graph, bg="#0D0E14")
         self.p2_graph_container.pack(fill="both", expand=True, padx=12, pady=(0, 8))
 
+        if HAS_MATPLOTLIB:
+            self.p2_fig = Figure(figsize=(8, 4.5), dpi=100, facecolor="#12141C")
+            self.p2_fig.subplots_adjust(hspace=0.42, left=0.08, right=0.90, top=0.90, bottom=0.12)
+            self.p2_ax1 = self.p2_fig.add_subplot(2, 1, 1)
+            self.p2_ax2 = self.p2_fig.add_subplot(2, 1, 2)
+            self.p2_ax2_r = self.p2_ax2.twinx()
+            self.p2_ax1.set_facecolor("#1A1D28")
+            self.p2_ax2.set_facecolor("#1A1D28")
+            self.p2_canvas = FigureCanvasTkAgg(self.p2_fig, master=self.p2_graph_container)
+            self.p2_canvas_widget = self.p2_canvas.get_tk_widget()
+            self.p2_canvas_widget.pack(fill="both", expand=True)
+
         self.p2_graph_placeholder = tk.Label(
             self.p2_graph_container,
             text="🎯 Phase 2 Camera Motion & Wind Jitter chart will appear here automatically during processing",
@@ -490,8 +520,6 @@ class StarTrailGUI:
         # State tracking for analytics
         self.p1_analytics_data = None
         self.p2_analytics_data = None
-        self.p1_canvas_widget = None
-        self.p2_canvas_widget = None
 
         # --- TAB 4: Final Output ---
         self.tab_output = tk.Frame(self.preview_notebook, bg=CARD_BG)
@@ -1044,6 +1072,7 @@ class StarTrailGUI:
             threads=threads,
             star_stabilize=self.star_stab_var.get(),
             ground_stabilize=self.ground_stab_var.get(),
+            ground_shear=self.ground_shear_var.get(),
             smooth_radius=smooth_radius,
             brightness_limit=brightness_limit,
             max_rotation=max_rot,
@@ -1153,20 +1182,25 @@ class StarTrailGUI:
 
                 elif msg_type == "ANALYTICS":
                     phase_num = data.get("phase")
+                    now = time.time()
                     if phase_num == 1:
                         self.p1_analytics_data = data
-                        self._render_p1_chart()
-                        try:
-                            self.preview_notebook.select(1)
-                        except Exception:
-                            pass
+                        if not hasattr(self, "_last_p1_draw") or (now - self._last_p1_draw > 0.15) or not data.get("is_partial"):
+                            self._last_p1_draw = now
+                            self._render_p1_chart()
+                            try:
+                                self.preview_notebook.select(1)
+                            except Exception:
+                                pass
                     elif phase_num == 2:
                         self.p2_analytics_data = data
-                        self._render_p2_chart()
-                        try:
-                            self.preview_notebook.select(2)
-                        except Exception:
-                            pass
+                        if not hasattr(self, "_last_p2_draw") or (now - self._last_p2_draw > 0.15) or not data.get("is_partial"):
+                            self._last_p2_draw = now
+                            self._render_p2_chart()
+                            try:
+                                self.preview_notebook.select(2)
+                            except Exception:
+                                pass
 
                 elif msg_type == "STEP_IMAGE":
                     img = Image.fromarray(data)
@@ -1199,7 +1233,7 @@ class StarTrailGUI:
         self.root.after(100, self._process_queue)
 
     def _render_p1_chart(self):
-        if not HAS_MATPLOTLIB or not self.p1_analytics_data:
+        if not HAS_MATPLOTLIB or not hasattr(self, "p1_fig") or not self.p1_analytics_data:
             return
 
         b_map = self.p1_analytics_data.get("brightness_map", {})
@@ -1208,10 +1242,6 @@ class StarTrailGUI:
 
         self.p1_graph_placeholder.place_forget()
 
-        if hasattr(self, "p1_canvas_widget") and self.p1_canvas_widget:
-            self.p1_canvas_widget.destroy()
-            self.p1_canvas_widget = None
-
         files = self.p1_analytics_data.get("files", list(b_map.keys()))
         thresh = self.p1_analytics_data.get("threshold", 1.0)
         ignored_set = set(self.p1_analytics_data.get("ignored_files", []))
@@ -1219,10 +1249,8 @@ class StarTrailGUI:
         x_indices = list(range(1, len(files) + 1))
         b_vals = [b_map.get(f, 0.0) for f in files]
 
-        fig = Figure(figsize=(8, 4.5), dpi=100, facecolor="#12141C")
-        fig.subplots_adjust(left=0.08, right=0.95, top=0.90, bottom=0.12)
-
-        ax = fig.add_subplot(1, 1, 1)
+        ax = self.p1_ax
+        ax.cla()
         ax.set_facecolor("#1A1D28")
 
         ax.plot(x_indices, b_vals, color="#3B82F6", linewidth=1.5, alpha=0.85, label="Frame Brightness")
@@ -1245,25 +1273,26 @@ class StarTrailGUI:
         ax.grid(True, color="#2A2E3D", linestyle=":", alpha=0.7)
         ax.legend(loc="upper right", facecolor="#12141C", edgecolor="#2A2E3D", labelcolor="#F3F4F6", fontsize=8)
 
-        canvas = FigureCanvasTkAgg(fig, master=self.p1_graph_container)
-        canvas.draw()
-        widget = canvas.get_tk_widget()
-        widget.pack(fill="both", expand=True)
-        self.p1_canvas_widget = widget
-
-        self.p1_graph_status_lbl.config(text=f"Analyzed {len(files)} frames ({len(disc_x)} discarded)", fg=ACCENT_GREEN if len(disc_x) == 0 else ACCENT_RED)
+        self.p1_canvas.draw_idle()
+        self.p1_graph_status_lbl.config(
+            text=f"Analyzed {len(files)} frames ({len(disc_x)} discarded)",
+            fg=ACCENT_GREEN if len(disc_x) == 0 else ACCENT_RED
+        )
 
     def _render_p2_chart(self):
-        if not HAS_MATPLOTLIB or not self.p2_analytics_data:
+        if not HAS_MATPLOTLIB or not hasattr(self, "p2_fig") or not self.p2_analytics_data:
             return
 
         p2 = self.p2_analytics_data
+        is_partial = p2.get("is_partial", False)
         raw_x = p2.get("raw_x", [])
         raw_y = p2.get("raw_y", [])
         smooth_x = p2.get("smooth_x", [])
         smooth_y = p2.get("smooth_y", [])
         raw_rot = p2.get("raw_rot", [])
         smooth_rot = p2.get("smooth_rot", [])
+        raw_h31 = p2.get("raw_h31", [])
+        smooth_h31 = p2.get("smooth_h31", [])
 
         frames_count = max(len(raw_x), len(raw_y))
         if frames_count == 0:
@@ -1271,58 +1300,85 @@ class StarTrailGUI:
 
         self.p2_graph_placeholder.place_forget()
 
-        if hasattr(self, "p2_canvas_widget") and self.p2_canvas_widget:
-            self.p2_canvas_widget.destroy()
-            self.p2_canvas_widget = None
-
-        has_rot = bool(len(raw_rot) == frames_count and len(smooth_rot) == frames_count and any(abs(r) > 0.0001 for r in raw_rot))
-        num_subplots = 2 if has_rot else 1
-
-        fig = Figure(figsize=(8, 4.5), dpi=100, facecolor="#12141C")
-        fig.subplots_adjust(hspace=0.40, left=0.08, right=0.95, top=0.90, bottom=0.12)
-
         x_indices = list(range(1, frames_count + 1))
 
         # Subplot 1: Translation Jitter (X / Y)
-        ax1 = fig.add_subplot(num_subplots, 1, 1)
+        ax1 = self.p2_ax1
+        ax1.cla()
         ax1.set_facecolor("#1A1D28")
 
-        if len(raw_x) == frames_count and len(smooth_x) == frames_count:
+        if is_partial or not smooth_x or len(smooth_x) != frames_count:
+            # During live scanning, plot raw cumulative displacement
+            if len(raw_x) == frames_count:
+                ax1.plot(x_indices, raw_x, color="#3B82F6", linewidth=1.4, label="X Shift / Motion (px)")
+            if len(raw_y) == frames_count:
+                ax1.plot(x_indices, raw_y, color="#A855F7", linewidth=1.4, label="Y Shift / Motion (px)")
+            ax1.set_title("🎯 Phase 2: Live Camera Displacement Capture (X/Y Shift)", color="#F3F4F6", fontsize=9, fontweight="bold", pad=4)
+        else:
+            # Complete phase: plot residual jitter (raw - smooth)
             jitter_x = [rx - sx for rx, sx in zip(raw_x, smooth_x)]
-            ax1.plot(x_indices, jitter_x, color="#3B82F6", linewidth=1.4, label="X Shift / Wind Jitter (px)")
-
-        if len(raw_y) == frames_count and len(smooth_y) == frames_count:
             jitter_y = [ry - sy for ry, sy in zip(raw_y, smooth_y)]
-            ax1.plot(x_indices, jitter_y, color="#A855F7", linewidth=1.4, label="Y Shift / Wind Jitter (px)")
+            ax1.plot(x_indices, jitter_x, color="#3B82F6", linewidth=1.4, label="X Jitter / Wind Shift (px)")
+            ax1.plot(x_indices, jitter_y, color="#A855F7", linewidth=1.4, label="Y Jitter / Wind Shift (px)")
+            ax1.set_title("🎯 Phase 2: Camera Translation & Wind Jitter Capture", color="#F3F4F6", fontsize=9, fontweight="bold", pad=4)
 
-        ax1.set_title("🎯 Phase 2: Horizontal & Vertical Camera Translation Shift", color="#F3F4F6", fontsize=9, fontweight="bold", pad=4)
         ax1.set_xlabel("Frame Index", color="#9CA3AF", fontsize=8)
-        ax1.set_ylabel("Displacement (px)", color="#9CA3AF", fontsize=8)
+        ax1.set_ylabel("Pixels", color="#9CA3AF", fontsize=8)
         ax1.tick_params(colors="#9CA3AF", labelsize=7)
         ax1.grid(True, color="#2A2E3D", linestyle=":", alpha=0.7)
         ax1.legend(loc="upper right", facecolor="#12141C", edgecolor="#2A2E3D", labelcolor="#F3F4F6", fontsize=7)
 
-        # Subplot 2: Rotation Wobble (dtheta)
-        if has_rot:
-            ax2 = fig.add_subplot(num_subplots, 1, 2)
-            ax2.set_facecolor("#1A1D28")
-            jitter_rot = [rr - sr for rr, sr in zip(raw_rot, smooth_rot)]
-            ax2.plot(x_indices, jitter_rot, color="#06B6D4", linewidth=1.4, label="Rotation Wobble (°)")
+        # Subplot 2: Rotation & Differential Edge Shear
+        ax2 = self.p2_ax2
+        ax2_r = self.p2_ax2_r
+        ax2.cla()
+        ax2_r.cla()
+        ax2.set_facecolor("#1A1D28")
 
-            ax2.set_title("🔄 Camera Rotation / Roll Wobble Jitter", color="#F3F4F6", fontsize=9, fontweight="bold", pad=4)
-            ax2.set_xlabel("Frame Index", color="#9CA3AF", fontsize=8)
-            ax2.set_ylabel("Rotation (°)", color="#9CA3AF", fontsize=8)
-            ax2.tick_params(colors="#9CA3AF", labelsize=7)
-            ax2.grid(True, color="#2A2E3D", linestyle=":", alpha=0.7)
-            ax2.legend(loc="upper right", facecolor="#12141C", edgecolor="#2A2E3D", labelcolor="#F3F4F6", fontsize=7)
+        raw_shear = p2.get("raw_shear", [])
+        smooth_shear = p2.get("smooth_shear", [])
+        has_rot = bool(len(raw_rot) == frames_count and any(abs(r) > 0.0001 for r in raw_rot))
+        has_shear = bool(len(raw_shear) == frames_count and any(abs(s) > 1e-6 for s in raw_shear))
 
-        canvas = FigureCanvasTkAgg(fig, master=self.p2_graph_container)
-        canvas.draw()
-        widget = canvas.get_tk_widget()
-        widget.pack(fill="both", expand=True)
-        self.p2_canvas_widget = widget
+        if not has_shear:
+            ax2_r.yaxis.set_visible(False)
+        else:
+            ax2_r.yaxis.set_visible(True)
 
-        self.p2_graph_status_lbl.config(text=f"Captured motion across {frames_count} frames", fg=ACCENT_GREEN)
+        if is_partial or not smooth_rot or len(smooth_rot) != frames_count:
+            if has_rot:
+                ax2.plot(x_indices, raw_rot, color="#06B6D4", linewidth=1.4, label="Rotation (°)")
+                ax2.set_ylabel("Rotation (°)", color="#06B6D4", fontsize=8)
+                ax2.tick_params(colors="#06B6D4", labelsize=7)
+
+            if has_shear:
+                target_ax = ax2_r if has_rot else ax2
+                target_ax.plot(x_indices, raw_shear, color="#F59E0B", linestyle="--", linewidth=1.4, label="Differential Edge Shift / Shear")
+                target_ax.set_ylabel("Differential Shear (kx)", color="#F59E0B", fontsize=8)
+                target_ax.tick_params(colors="#F59E0B", labelsize=7)
+        else:
+            if has_rot:
+                jitter_rot = [rr - sr for rr, sr in zip(raw_rot, smooth_rot)]
+                ax2.plot(x_indices, jitter_rot, color="#06B6D4", linewidth=1.4, label="Rotation Wobble (°)")
+                ax2.set_ylabel("Rotation (°)", color="#06B6D4", fontsize=8)
+                ax2.tick_params(colors="#06B6D4", labelsize=7)
+
+            if has_shear and len(smooth_shear) == frames_count:
+                jitter_shear = [rs - ss for rs, ss in zip(raw_shear, smooth_shear)]
+                target_ax = ax2_r if has_rot else ax2
+                target_ax.plot(x_indices, jitter_shear, color="#F59E0B", linestyle="--", linewidth=1.4, label="Differential Edge Shear Jitter")
+                target_ax.set_ylabel("Edge Shear Jitter (kx)", color="#F59E0B", fontsize=8)
+                target_ax.tick_params(colors="#F59E0B", labelsize=7)
+
+        ax2.set_title("📐 8-DOF Rotation & Differential Edge Shear / Scale", color="#F3F4F6", fontsize=9, fontweight="bold", pad=4)
+        ax2.set_xlabel("Frame Index", color="#9CA3AF", fontsize=8)
+        ax2.tick_params(colors="#9CA3AF", labelsize=7)
+        ax2.grid(True, color="#2A2E3D", linestyle=":", alpha=0.7)
+        ax2.legend(loc="upper right", facecolor="#12141C", edgecolor="#2A2E3D", labelcolor="#F3F4F6", fontsize=7)
+
+        self.p2_canvas.draw_idle()
+        status_text = f"Capturing motion across {frames_count} frames..." if is_partial else f"Captured motion across {frames_count} frames"
+        self.p2_graph_status_lbl.config(text=status_text, fg=ACCENT_CYAN if is_partial else ACCENT_GREEN)
 
     def _clear_logs_and_output(self):
         # 1. Clear log text boxes
@@ -1360,12 +1416,13 @@ class StarTrailGUI:
         # 5. Clear analytics graphs
         self.p1_analytics_data = None
         self.p2_analytics_data = None
-        if hasattr(self, "p1_canvas_widget") and self.p1_canvas_widget:
-            self.p1_canvas_widget.destroy()
-            self.p1_canvas_widget = None
-        if hasattr(self, "p2_canvas_widget") and self.p2_canvas_widget:
-            self.p2_canvas_widget.destroy()
-            self.p2_canvas_widget = None
+        if hasattr(self, "p1_ax"):
+            self.p1_ax.cla()
+            self.p1_canvas.draw_idle()
+        if hasattr(self, "p2_ax1"):
+            self.p2_ax1.cla()
+            self.p2_ax2.cla()
+            self.p2_canvas.draw_idle()
 
         self.p1_graph_status_lbl.config(text="Awaiting analysis...", fg=TEXT_MUTED)
         self.p1_graph_placeholder.place(relx=0.5, rely=0.5, anchor="center")
