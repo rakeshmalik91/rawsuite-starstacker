@@ -1,89 +1,98 @@
-# Star Trail Stacker
+# RawSuite - StarStacker
 
-`star_trail.py` - A high-performance Python utility for stacking long-exposure sequences (Sony ARW or standard images) into stunning star trail images using the 'Lighten' blend mode.
+![RawSuite - StarStacker icon](assets/icons/rawsuite-starstacker.png)
+
+RawSuite - StarStacker combines RAW or raster image sequences into star trails with a per-channel **Lighten** blend. The application is implemented in Rust and includes a desktop GUI and a command-line interface.
+
+RAW decoding and development run in-process with the Rust `rawler` library. Image processing, metadata handling, and MP4 encoding also run in-process; the app does not invoke ExifTool, RawTherapee, FFmpeg, or other external processing tools.
 
 ## Features
 
-- **Ground Stabilization**: Anchors the landscape to remove wind jitter. Includes **Rotational Stabilization** (experimental) to handle tilted horizons.
-- **Star Localization (experimental)**: Locks onto a celestial anchor to create perfect circular arcs and remove high-frequency shake.
-- **Time-Aware Smoothing**: Uses EXIF timestamps to intelligently smooth motion curves across varying intervals.
-- **Real-time Monitoring**: Watch your trails grow with the `--save-steps` flag.
-- **Automatic Metadata**: Copies camera and lens metadata from the source sequence to the final stack.
+- Full-resolution RAW development and raster image stacking.
+- Optional ground or star stabilization, motion smoothing, rotation correction, and ground shear.
+- Automatic or manual brightness filtering to reject unwanted frames.
+- JPEG output with compatible EXIF metadata copied from the source sequence.
+- Optional progressive-trail or stabilized-frame MP4 output.
+- Parallel frame processing in memory-budgeted batches.
+- Live previews, progress, and brightness/motion diagnostics in the desktop app.
 
-## Installation
+## Build
 
-### Dependencies
-```bash
-pip install -r requirements.txt
-```
-
-### Specialized Tools
-- **ExifTool**: Required for metadata copy. It should be located in `../lib/exif-tools/exiftool.exe`.
-
-## Usage
-
-### Desktop GUI App
-Launch the interactive dark-themed desktop app with full drag-and-drop support, real-time live previewing, and visual settings controls:
-
-![Star Trail Stacker Desktop GUI](media/ss1.jpg)
+Install the Rust toolchain, then build both the desktop app and CLI:
 
 ```bash
-python gui.py
-# or
-python star_trail.py --gui
+cargo build --release
 ```
-- **Drag & Drop**: Drag image folders directly into the app window.
-- **Live Preview**: Watch the star trail stack build in real time.
-- **Full Control**: Interactively adjust Ground/Star Stabilization, Brightness Boost, Rotation limits, and Video export settings.
 
-### Basic CLI Stacking
+The desktop executable is `target/release/rawsuite-starstacker` (or `rawsuite-starstacker.exe` on Windows). The separate `rawsuite-starstacker-cli` executable provides terminal output for command-line processing. On Windows, launching the desktop executable does not open a console; its icon is embedded in the executable and used by the window and taskbar.
+
+## Desktop app
+
+Run the desktop app without arguments, or pass a folder to load it at startup. The startup splash can be skipped with `--no-splash`:
+
 ```bash
-python star_trail.py "path/to/frames"
+cargo run --release
+cargo run --release -- "path/to/frames"
+cargo run --release -- --no-splash
 ```
 
-### Removing Wind Jitter (Ground Stabilization)
+Choose a folder containing a sequence, select an output path, and adjust processing options in the controls. You can also drag and drop an image folder onto the window. The preview, filmstrip, progress, and analysis panels update as work proceeds.
+
+By default, the JPEG is saved beside the source folder as `<folder name>.jpg`; an enabled MP4 uses the same base name with `.mp4`. Custom paths accept `{source}` (full source path), `{parent}` (its parent), and `{folder}` or `{folder_name}` (its name). Angle-bracket aliases such as `<source>` and `<folder name>` are also supported.
+
+## Command line
+
+Use the CLI executable to stack a folder of frames:
+
 ```bash
-python star_trail.py "path/to/frames" --ground-stabilize --save-steps --overwrite
+cargo run --release --bin rawsuite-starstacker-cli -- "path/to/frames"
 ```
 
-### Results Comparison
-| Standard Stacking | Ground Stabilized (Locked) |
+Enable ground stabilization and save periodic intermediate stacks:
+
+```bash
+cargo run --release --bin rawsuite-starstacker-cli -- "path/to/frames" --ground-stabilize --save-steps --overwrite
+```
+
+Generate a progressive trail video:
+
+```bash
+cargo run --release --bin rawsuite-starstacker-cli -- "path/to/frames" --video --fps 30
+```
+
+Use `rawsuite-starstacker-cli --help` to see all flags. Common options:
+
+| Option | Description |
+| :--- | :--- |
+| `-o`, `--output <path>` | Output JPEG file or existing directory. If omitted, writes `<folder name>.jpg` beside the source folder. Supports `{source}`, `{parent}`, `{folder}`, and `{folder_name}` variables. |
+| `--limit <count>` | Process at most this many frames; `0` (the default) means all frames. |
+| `--overwrite` | Replace the requested output if it already exists. Without this or `--skip`, a unique output name is chosen. |
+| `--skip` | Do not process when the requested output already exists. |
+| `--threads <count>` | Number of parallel image-processing threads. Defaults to available CPU parallelism. |
+| `--bright <factor>` | Brightness multiplier applied to developed frames; default is `1.0`. |
+| `--brightness-limit <auto\|none\|0..1>` | Filter frames by mean brightness. `auto` is the default; `none` disables filtering. |
+| `--ground-stabilize` | Stabilize the landscape using motion estimated from the lower part of the image. |
+| `--ground-shear` | Also correct small horizontal shear during ground stabilization. |
+| `--star-stabilize` | Track the brightest point and stabilize around its motion. |
+| `--smooth <count>` | Set the motion smoothing radius in frames. |
+| `--max-rotation <degrees>` | Maximum rotation correction; `0` disables rotation estimation. Default is `5`. |
+| `--motion-width <pixels>` | Maximum width used for motion analysis; `0` keeps the source width. Default is `1500`. |
+| `--save-steps` | Save an intermediate JPEG every five successfully processed frames and at the end. |
+| `--save-jpg` | Export decoded, corrected source frames as JPEGs into a sibling `_jpg` folder. |
+| `--video [trail\|no-trail]` | Export an MP4. `trail` shows the stack growing; `no-trail` exports individual frames. |
+| `--fps <count>` | MP4 frame rate; default is `30`. |
+| `--video-width <pixels>` | Maximum MP4 width; default is `3840`. Use `0` to retain the source width. |
+
+Supported raster formats include JPEG, PNG, and TIFF. RAW extensions are provided by the in-process Rawler decoder.
+
+## Results
+
+| Standard stacking | Ground stabilized |
 | :---: | :---: |
 | <img src="data/2025-09-27%20-%20Hali%20Country%20TL2_star_trail_resized.jpg" width="500"> | <img src="data/2025-09-27%20-%20Hali%20Country%20TL2_star_trail_ground_locked_sm300_resized.jpg" width="500"> |
 
+The `data/` folder contains sample images and motion diagnostic data; default outputs are written beside the source folder.
 
+## Application identity
 
-### Circular Arcs / Star Tracking (experimental)
-```bash
-python star_trail.py "path/to/frames" --star-stabilize --limit 100
-```
-> [!NOTE]
-> This mode is currently experimental and requires clear visibility of the celestial pivot point.
-
-### Advanced Options
-
-#### General Options
-- `-o`, `--output <path>`: Specific output JPG filename or directory. If omitted or set to a directory, defaults to a file named after the source folder with appropriate suffixes.
-- `--limit <int>`: Limit the number of frames processed from the input sequence.
-- `--overwrite`: Automatically overwrite existing output files without prompting.
-- `--skip`: Automatically skip processing if the output file already exists.
-- `--threads <int>`: Number of concurrent RAW processing threads (defaults to CPU count).
-- `--bright <float>`: Apply a brightness boost factor to the frames during processing (default: 1.0).
-- `--save-steps`: Continuously update and save the output JPG file after processing every frame, allowing real-time progress monitoring.
-- `--save-jpg`: Save converted JPEG frames from RAW ARW inputs into a separate folder (suffix `_jpg`).
-
-#### Stabilization & Filtering
-- `--ground-stabilize`: Remove high-frequency wind jitter by anchoring the landscape using bottom-masked phase correlation and motion smoothing.
-- `--star-stabilize`: Align frames dynamically by tracking the brightest celestial anchor to ensure perfect circular star trails.
-- `--smooth <int>`: Set a specific radius (in frames) for Gaussian motion curve smoothing (defaults to 100% of the sequence length).
-- `--brightness-limit <value>`: Exclude overexposed frames (e.g. headlights, clouds) using a threshold (0.0 to 1.0) or `auto` (uses standard deviation), or `none`/`1.0` to disable.
-- `--max-rotation <float>`: Maximum allowed per-frame rotation in degrees for ECC stabilization (default: 5.0). Use `0` to disable rotation tracking.
-- `--motion-width <int>`: Downscaled image width used during the motion detection phase to speed up analysis (default: 1500).
-
-#### Video Generation
-- `--video [trail|no-trail]`: Generate an MP4 video of the sequence. `trail` (default if flag is set) renders the progressive stack growing, while `no-trail` outputs the individual stabilized frames.
-- `--fps <int>`: Frame rate for the output video (default: 30).
-- `--video-width <int>`: Maximum width of the output video in pixels (default: 3840 for 4K). Set to `0` to preserve the original sequence resolution.
-
-## Data Folder
-The `data/` folder typically contains sample sequences or output files when following default naming conventions.
+The desktop executable is named `rawsuite-starstacker`; the separate terminal executable is `rawsuite-starstacker-cli`. Both use the product name **RawSuite - StarStacker**. The app icon carries a small RawSuite prism badge in its lower-right corner; the desktop app also includes a branded startup splash and About dialog.

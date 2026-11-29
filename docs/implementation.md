@@ -1,108 +1,84 @@
-# Star Trail Stacker - Technical Implementation Details
+# RawSuite - StarStacker: Technical Implementation
 
-This document outlines the technical architecture, mathematical methodologies, and execution pipeline of the Star Trail Stacker (`star_trail.py`).
+RawSuite - StarStacker is a native Rust desktop and command-line application. Its processing pipeline keeps the original workflow: discover frames, optionally filter and analyze motion, develop and align images, combine them with a Lighten blend, and write image and optional video output.
 
----
+RAW decoding and development use the in-process `rawler` crate. Raster decoding and resizing use the `image` crate, parallel work uses Rayon, motion correlation uses Rust FFTs, metadata is handled with `kamadak-exif`, and H.264 video is encoded with OpenH264 and muxed with the Rust `mp4` crate. The application does not shell out to external RAW, metadata, or video-processing tools.
 
-## Technical Overview
-
-The utility is a high-performance Python script designed to stack Sony RAW (`.ARW`) or standard image files (`.jpg`, `.png`, etc.) into star trail images using the **Lighten blend mode**. Beyond basic stacking, it resolves common real-world astrophotography challenges:
-- **Wind Jitter & Shift**: Stabilizes ground landscapes or tracks celestial movement.
-- **Varying Intervals**: Performs time-aware smoothing of camera motion.
-- **Overexposed Frames**: Filters out frames contaminated by headlights, airplanes, or satellites.
-- **Metadata Retention**: Injects original shooting metadata (camera model, lens, EXIF settings) back into the stacked output.
-
----
-
-## Stacking Pipeline
-
-The stacker operates in four distinct phases:
+## Pipeline
 
 ```mermaid
 graph TD
-    A[Input Image Sequence] --> B[Phase 1: Brightness Filtering]
-    B --> C[Phase 2: Motion Capture & Smoothing]
-    C --> D[Phase 3: Parallel RAW Converted & Stacking]
-    D --> E[Phase 4: Metadata Injection]
-    E --> F[Final Output JPG / MP4 Video]
+    A[Input folder] --> B[Discover and sort supported images]
+    B --> C[Optional brightness filtering]
+    C --> D[Optional motion estimation and smoothing]
+    D --> E[Full-resolution decode and correction]
+    E --> F[Per-channel Lighten blend]
+    F --> G[JPEG and optional MP4 output]
+    G --> H[Compatible EXIF metadata]
 ```
 
-### Phase 1: Brightness Filtering
-To prevent clouds, passing headlights, or satellites from ruining the stack:
-1. **Parallel Mean Calculation**: The mean brightness of each frame is evaluated concurrently.
-2. **Auto-Thresholding**: In `'auto'` mode, the script calculates a robust cutoff threshold based on clean (non-zero) frame statistics:
-   $$\text{Threshold} = \text{Mean} + (0.5 \times \text{StdDev})$$
-3. **Filtering**: Any frame exceeding this threshold is discarded from the list of files to process.
+### Output paths
 
----
+The default JPEG is written beside the source directory as `<folder name>.jpg`; an enabled MP4 uses the same stem with `.mp4`. Custom paths expand `{source}` to the full input directory, `{parent}` to its parent, and `{folder}` or `{folder_name}` to its name. The equivalent angle-bracket tokens `<source>`, `<parent>`, `<folder>`, and `<folder name>` are also accepted in the GUI and CLI.
 
-### Phase 2: Motion Capture & Stabilization
-If stabilization (`--ground-stabilize` or `--star-stabilize`) is enabled, the program analyzes camera motion before rendering the final frames.
+### Input and brightness filtering
 
-#### 1. Frame Alignment Logic
-- **Ground Stabilization**:
-  - Focuses on the bottom portion of the image (defaulting to the bottom 40%).
-  - **Phase Correlation**: Detects sub-pixel translation (`dx`, `dy`) between consecutive frames.
-  - **ORB + RANSAC** (Rotation): Detects rotation (`dangle`) using ORB feature match coordinates filtered via RANSAC.
-- **Star Stabilization**:
-  - Automatically identifies the brightest celestial spot (ignoring single hot pixels using a $15 \times 15$ Gaussian blur).
-  - Tracks that star patch across frames using sub-pixel phase correlation inside a local $100 \times 100$ window.
+The stacker reads supported image files directly within the selected folder and sorts their paths before processing. Raster inputs include JPEG, PNG, and TIFF; RAW extensions are supplied by Rawler.
 
-#### 2. Detrending & Gaussian Smoothing
-A simple Gaussian filter applied to cumulative motion curves creates boundary artifacts (edge curling/shrinkage) when a slow drift is present. To prevent this:
-1. The motion curve is first **detrended** by fitting a 2nd-degree polynomial representing the macro-drift.
-2. The detrended residual is padded using edge-extension and smoothed with a Gaussian kernel.
-3. The macro-drift trend is added back.
+When filtering is enabled, each frame's mean brightness is measured from a small thumbnail or preview. `auto` computes a threshold from non-zero measurements:
 
-```
-       Cumulative Motion Path            Detrended residual              Smoothed Curve
-       
-          /                                 _/\_                            /
-         /  _/\_                           /    \                          /  _--_
-        /  /    \      ==[Detrend]==>     /      \     ==[Retrend]==>     /  /    \
-       /  /                                                             /  /
-      /                                                                /
+```text
+threshold = mean + 0.5 * standard_deviation
 ```
 
-#### 3. Time-Aware Weighting
-When frame intervals vary (e.g., buffer pauses or battery swaps), frame-index-based smoothing leads to uneven motion representation. The stacker implements time-aware smoothing using EXIF timestamps:
-$$\text{Weight}_j = \exp\left(-\frac{1}{2} \left(\frac{t_j - t_i}{\sigma}\right)^2\right)$$
-where $\sigma$ is estimated from the average interval length and the frame smoothing radius.
+Frames above the threshold are excluded. A numeric threshold can be supplied from `0` to `1`; `none` disables filtering. Failed brightness reads are reported as warnings and the corresponding full-resolution decode is attempted in the normal processing phase.
 
-#### 4. Rotation Validation
-Rotational stabilization can occasionally introduce artifacts if feature matching is weak. The tool validates whether rotation improves alignment by comparing the **Sum of Squared Differences (SSD)** of edge pixels against center pixels on sample frames:
-- If edge SSD decreases with rotation and center SSD does not degrade by $>1\%$, translation + rotation matrix mapping (`cv2.warpAffine`) is used.
-- Otherwise, the program falls back to translation-only stabilization.
+### Motion analysis
 
----
+Motion analysis runs only when ground or star stabilization is selected. Frames are reduced to the configured analysis width before grayscale conversion.
 
-### Phase 3: Parallel Stacking & Rendering
-Processing high-resolution RAW files is CPU-bound. To maintain optimal throughput:
-1. **ThreadPoolExecutor**: Processes and decodes images in parallel.
-2. **Threaded RAW Development**: Raw files are developed using `rawpy` parameters in parallel worker threads.
-3. **Sequential Stacking**: Blended iteratively on the main thread using:
-   $$\text{Stacked}[y, x] = \max(\text{Stacked}[y, x], \text{Frame}[y, x])$$
-4. **Optional Video Generation**: If `--video` is requested, the growing stack state (or stabilized single frames) is written directly into an MP4 container (`mp4v` codec) at the specified FPS and resolution.
+- **Ground stabilization** estimates translation with phase correlation on the lower 40 percent of adjacent frames.
+- **Rotation** is estimated from FAST keypoints and BRIEF-style descriptors, with RANSAC filtering. The candidate correction is validated against sampled frames; the stacker falls back to translation-only correction if rotation does not improve alignment.
+- **Ground shear** optionally estimates a small horizontal shear from the translation difference between the left and right halves of the ground region.
+- **Star stabilization** finds the brightest point in the first frame and tracks it across the sequence with local phase correlation.
 
----
+Relative motion is cleaned and accumulated before smoothing. Translation and shear curves use detrending and Gaussian smoothing; translation can use EXIF capture times when available. Rotation uses a time-based polynomial guide. The difference between the measured and smoothed paths becomes each frame's affine correction. Motion diagnostics are reported in the GUI and written to `data/jitter_data.json`.
 
-### Phase 4: Metadata Injection
-Since processing through OpenCV/Pillow strips standard metadata headers:
-1. **Exiftool Invocation**: The script runs `exiftool.exe` as a subprocess.
-2. **Tag Copying**: It copies all tags (excluding thumbnail IFD1 tags to prevent corruption) from the last original image in the sequence to the final output file:
-   ```bash
-   exiftool -TagsFromFile source.ARW -All:All --IFD1:All -overwrite_original final_output.jpg
-   ```
+### Decode, transform, and stack
 
----
+RAW files are decoded and developed in-process at full resolution. Raster files are decoded directly. EXIF orientation is applied before processing, then the optional brightness factor and motion correction are applied. Transform matrices are centered on each decoded frame.
 
-## Core Configuration Reference
+The stack is updated per channel:
 
-| Option | Command Line Flag | Default | Description |
-| :--- | :--- | :--- | :--- |
-| Ground Lock | `--ground-stabilize` | Disabled | Anchors the landscape to eliminate wind-jitter. |
-| Star Lock | `--star-stabilize` | Disabled | Rotates & translates around the celestial pivot. |
-| Smoothing Radius | `--smooth <int>` | 1.0 * Length | Standard/Time-aware Gaussian kernel radius. |
-| Brightness Limit | `--brightness-limit <val>`| `'auto'` | Max acceptable mean brightness (filters out headlights). |
-| Threads | `--threads <int>` | CPU Count | Number of concurrent image processing threads. |
-| Video Export | `--video [trail/no-trail]` | Disabled | Exports stacking progression as `.mp4`. |
+```text
+stack[y, x, channel] = max(stack[y, x, channel], frame[y, x, channel])
+```
+
+Image decoding is parallelized in batches. The batch size is derived from image dimensions and an estimated working-set budget of 1 GiB, capped by the configured thread count. This bounds concurrent frame buffers; decoder-internal allocations are additional.
+
+With `--save-steps`, the current stack is written every five successfully processed frames and once at completion. `--save-jpg` writes corrected decoded source frames into a sibling folder whose name ends in `_jpg`.
+
+### Output and metadata
+
+The final image is a full-resolution JPEG. Compatible primary-IFD EXIF fields are copied from the last frame in the filtered sequence. The output orientation is set to normal because orientation has already been applied to the pixels. Unsupported or absent metadata is reported as a warning.
+
+Optional MP4 output uses OpenH264 for H.264 encoding and the Rust `mp4` crate for muxing:
+
+- `trail` records the progressive Lighten blend.
+- `no-trail` records individual frames, using motion-corrected frames when stabilization is enabled.
+
+Video dimensions preserve aspect ratio and are adjusted to even pixel dimensions where necessary. No FFmpeg executable is used.
+
+## Concurrency and memory
+
+Rayon is used for thumbnail brightness analysis, per-pixel operations, and parallel full-resolution frame decoding. Frames are decoded in bounded batches and merged in sequence order so the final Lighten blend is deterministic. Motion analysis remains sequential because each estimate depends on the preceding frame or tracked star position.
+
+The memory estimate controls the number of concurrently decoded frames, not the total process memory. The active stack, motion samples, previews, RAW decoder buffers, and video encoder also use memory.
+
+## Desktop app, identity, and icons
+
+The crate and desktop executable are named `rawsuite-starstacker`; `rawsuite-starstacker-cli` is the separate terminal executable for command-line processing. On Windows, the desktop executable uses the GUI subsystem so launching it does not open a console. The desktop app displays a branded startup splash (skippable with `--no-splash`) and an About dialog. Both binaries use the product name **RawSuite - StarStacker** in their UI or help and Windows executable metadata. The vector source and generated PNG/ICO assets are in `assets/icons/`; the icon carries a small RawSuite prism badge in its lower-right corner, the PNG is embedded for the desktop window, splash, About dialog, and taskbar, and the ICO is embedded in the Windows executable during the build.
+
+## Tests
+
+The Rust test suite covers image orientation and thumbnail dimensions, motion correlation and smoothing, brightness thresholding, output naming, Lighten blending, and a synthetic end-to-end raster stacking run.
