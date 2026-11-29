@@ -19,13 +19,15 @@ graph TD
 
 ### Output paths
 
-The default JPEG is written beside the source directory as `<folder name>.jpg`; an enabled MP4 uses the same stem with `.mp4`. Custom paths expand `{source}` to the full input directory, `{parent}` to its parent, and `{folder}` or `{folder_name}` to its name. The equivalent angle-bracket tokens `<source>`, `<parent>`, `<folder>`, and `<folder name>` are also accepted in the GUI and CLI.
+The default JPEG is written beside the source directory as `<folder name>.jpg`, or `<folder name>.<limit>.jpg` when a nonzero frame limit is set; an enabled MP4 uses the same stem with `.mp4`. The folder name is preserved in full, including embedded dots. Custom paths expand `{source}` to the full input directory, `{parent}` to its parent, and `{folder}` or `{folder_name}` to its name. The equivalent angle-bracket tokens `<source>`, `<parent>`, `<folder>`, and `<folder name>` are also accepted in the GUI and CLI.
+
+The desktop profile at `~/.rawsuite-starstacker/profile.json` stores window geometry, section expansion, the last selected folder and image, output path, and processing settings.
 
 ### Input and brightness filtering
 
 The stacker reads supported image files directly within the selected folder and sorts their paths before processing. Raster inputs include JPEG, PNG, and TIFF; RAW extensions are supplied by Rawler.
 
-When filtering is enabled, each frame's mean brightness is measured from a small thumbnail or preview. `auto` computes a threshold from non-zero measurements:
+Brightness filtering is disabled by default. When enabled, each frame's mean brightness is measured from a small thumbnail or preview. `auto` computes a threshold from non-zero measurements:
 
 ```text
 threshold = mean + 0.5 * standard_deviation
@@ -35,7 +37,7 @@ Frames above the threshold are excluded. A numeric threshold can be supplied fro
 
 ### Motion analysis
 
-Motion analysis runs only when ground or star stabilization is selected. Frames are reduced to the configured analysis width before grayscale conversion.
+Motion analysis runs only when ground or star stabilization is selected; both are disabled by default. Frames are reduced to the configured analysis width before grayscale conversion.
 
 - **Ground stabilization** estimates translation with phase correlation on the lower 40 percent of adjacent frames.
 - **Rotation** is estimated from FAST keypoints and BRIEF-style descriptors, with RANSAC filtering. The candidate correction is validated against sampled frames; the stacker falls back to translation-only correction if rotation does not improve alignment.
@@ -54,7 +56,7 @@ The stack is updated per channel:
 stack[y, x, channel] = max(stack[y, x, channel], frame[y, x, channel])
 ```
 
-Image decoding is parallelized in batches. The batch size is derived from image dimensions and an estimated working-set budget of 1 GiB, capped by the configured thread count. This bounds concurrent frame buffers; decoder-internal allocations are additional.
+Image decoding is parallelized in batches. The batch size is derived from image dimensions and the configurable estimated working-set budget (1 GiB by default), capped by the configured thread count. This bounds concurrent frame buffers; decoder-internal allocations are additional.
 
 With `--save-steps`, the current stack is written every five successfully processed frames and once at completion. `--save-jpg` writes corrected decoded source frames into a sibling folder whose name ends in `_jpg`.
 
@@ -67,13 +69,14 @@ Optional MP4 output uses OpenH264 for H.264 encoding and the Rust `mp4` crate fo
 - `trail` records the progressive Lighten blend.
 - `no-trail` records individual frames, using motion-corrected frames when stabilization is enabled.
 
-Video dimensions preserve aspect ratio and are adjusted to even pixel dimensions where necessary. No FFmpeg executable is used.
+Video dimensions preserve aspect ratio, are adjusted to even pixel dimensions, and fit OpenH264's 3840x2160 landscape or 2160x3840 portrait limits. No FFmpeg executable is used.
 
 ## Concurrency and memory
 
 Rayon is used for thumbnail brightness analysis, per-pixel operations, and parallel full-resolution frame decoding. Frames are decoded in bounded batches and merged in sequence order so the final Lighten blend is deterministic. Motion analysis remains sequential because each estimate depends on the preceding frame or tracked star position.
 
 The memory estimate controls the number of concurrently decoded frames, not the total process memory. The active stack, motion samples, previews, RAW decoder buffers, and video encoder also use memory.
+Set the desktop app's memory limit in Performance, or use `--memory-limit <MiB>` with the CLI.
 
 ## Desktop app, identity, and icons
 

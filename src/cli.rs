@@ -4,7 +4,7 @@ use anyhow::{Context, Result, anyhow};
 use clap::{Parser, ValueEnum};
 
 use crate::{
-    BrightnessLimit, StackEvent, StackOptions, VideoMode, default_output_path,
+    BrightnessLimit, StackEvent, StackOptions, VideoMode, default_output_path_with_limit,
     resolve_output_path_variables, stacker::run_stack,
 };
 
@@ -47,13 +47,15 @@ struct Cli {
     bright: f32,
     #[arg(long, default_value_t = default_threads())]
     threads: usize,
+    #[arg(long, default_value_t = 1024, value_name = "MIB")]
+    memory_limit: usize,
     #[arg(long)]
     overwrite: bool,
     #[arg(long)]
     skip: bool,
     #[arg(long)]
     smooth: Option<usize>,
-    #[arg(long, default_value = "auto", value_name = "auto|none|0..1")]
+    #[arg(long, default_value = "none", value_name = "auto|none|0..1")]
     brightness_limit: String,
     #[arg(long, default_value_t = 5.0)]
     max_rotation: f32,
@@ -84,7 +86,7 @@ pub fn run() -> Result<()> {
 
     let input_dir = cli.input_dir.context("Missing input directory")?;
     let brightness_limit = parse_brightness_limit(&cli.brightness_limit)?;
-    let default_path = default_output_path(&input_dir);
+    let default_path = default_output_path_with_limit(&input_dir, cli.limit);
     let output_template = cli.output.unwrap_or_else(|| default_path.clone());
     let mut output_path = resolve_output_path_variables(&input_dir, &output_template);
     if output_path.is_dir() {
@@ -105,6 +107,7 @@ pub fn run() -> Result<()> {
         brightness_limit,
         brightness_boost: cli.bright,
         threads: cli.threads.max(1),
+        memory_limit_mb: cli.memory_limit.max(1),
         star_stabilize: cli.star_stabilize,
         ground_stabilize: cli.ground_stabilize,
         ground_shear: cli.ground_shear,
@@ -189,5 +192,28 @@ mod tests {
             BrightnessLimit::Threshold(0.85)
         );
         assert!(parse_brightness_limit("1.2").is_err());
+    }
+
+    #[test]
+    fn cli_defaults_disable_brightness_filter_and_stabilization() {
+        let cli = Cli::try_parse_from(["rawsuite-starstacker-cli", "frames"]).unwrap();
+
+        assert_eq!(cli.brightness_limit, "none");
+        assert!(!cli.ground_stabilize);
+        assert!(!cli.star_stabilize);
+        assert_eq!(cli.memory_limit, 1024);
+    }
+
+    #[test]
+    fn cli_accepts_a_custom_memory_limit() {
+        let cli = Cli::try_parse_from([
+            "rawsuite-starstacker-cli",
+            "frames",
+            "--memory-limit",
+            "512",
+        ])
+        .unwrap();
+
+        assert_eq!(cli.memory_limit, 512);
     }
 }

@@ -4,7 +4,6 @@ use std::{
     io::BufWriter,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow};
@@ -42,9 +41,10 @@ const AUTO_BRIGHTNESS_FACTOR: f32 = 0.5;
 const DEFAULT_SMOOTH_MIN: usize = 20;
 const DEFAULT_SMOOTH_FACTOR: f32 = 1.0;
 const MIN_TIMESTAMP_DIFF_SECONDS: i64 = 1;
-const MAX_FRAME_MEMORY_BYTES: usize = 1024 * 1024 * 1024;
+const BYTES_PER_MIB: usize = 1024 * 1024;
 const ESTIMATED_BYTES_PER_PIXEL: usize = 16;
 const PREVIEW_MAX_EDGE: u32 = 960;
+const PREVIEW_EVERY_N_FRAMES: usize = 10;
 
 #[derive(Serialize)]
 struct MotionDataFile {
@@ -260,7 +260,6 @@ pub fn run_stack(
     let mut stacked: Option<RgbImage> = None;
     let mut first_size = None;
     let mut processed_frames = 0;
-    let mut last_preview_at = Instant::now() - Duration::from_secs(1);
     let mut next_index = 0;
     let total = files.len();
 
@@ -309,10 +308,19 @@ pub fn run_stack(
         return Err(anyhow!("Could not decode any source frames"));
     };
     let dimensions = first_size.unwrap_or(stacked_image.dimensions());
-    let bytes_per_frame = dimensions.0 as usize * dimensions.1 as usize * ESTIMATED_BYTES_PER_PIXEL;
-    let batch_size = (MAX_FRAME_MEMORY_BYTES / bytes_per_frame.max(1))
-        .max(1)
-        .min(threads);
+    let batch_size = frame_batch_size(dimensions, threads, options.memory_limit_mb);
+    if batch_size < threads {
+        emit_progress(
+            callback,
+            Stage::Stacking,
+            next_index,
+            total,
+            format!(
+                "Estimated {} MiB memory budget limits frame concurrency to {batch_size} (configured worker threads: {threads})",
+                options.memory_limit_mb.max(1)
+            ),
+        );
+    }
 
     while next_index < total {
         if cancel.load(Ordering::Relaxed) {
@@ -383,9 +391,8 @@ pub fn run_stack(
             if options.save_steps && (processed_frames % 5 == 0 || index + 1 == total) {
                 write_jpeg(&output_path, &stacked_image, 90)?;
             }
-            if last_preview_at.elapsed() >= Duration::from_millis(150) || index + 1 == total {
+            if should_emit_preview(processed_frames) {
                 emit_preview(callback, &stacked_image);
-                last_preview_at = Instant::now();
             }
             emit_progress(
                 callback,
@@ -949,6 +956,19 @@ fn quadratic_fit(x: &[f32], y: &[f32]) -> Vec<f32> {
         .collect()
 }
 
+fn frame_batch_size(dimensions: (u32, u32), threads: usize, memory_limit_mb: usize) -> usize {
+    let bytes_per_frame = (dimensions.0 as usize)
+        .saturating_mul(dimensions.1 as usize)
+        .saturating_mul(ESTIMATED_BYTES_PER_PIXEL);
+    (memory_limit_mb.max(1).saturating_mul(BYTES_PER_MIB) / bytes_per_frame.max(1))
+        .max(1)
+        .min(threads.max(1))
+}
+
+fn should_emit_preview(processed_frames: usize) -> bool {
+    processed_frames > 0 && processed_frames % PREVIEW_EVERY_N_FRAMES == 0
+}
+
 fn process_frame(
     index: usize,
     path: &Path,
@@ -1038,22 +1058,8 @@ struct VideoSink {
 
 impl VideoSink {
     fn new(path: &Path, first_frame: &RgbImage, fps: u32, max_width: u32) -> Result<Self> {
-        let mut width = if max_width > 0 && first_frame.width() > max_width {
-            max_width
-        } else {
-            first_frame.width()
-        };
-        let mut height = ((first_frame.height() as f64 * width as f64
-            / first_frame.width().max(1) as f64)
-            .round() as u32)
-            .max(2);
-        width = width.max(2);
-        if width % 2 != 0 {
-            width -= 1;
-        }
-        if height % 2 != 0 {
-            height -= 1;
-        }
+        let (width, height) =
+            video_dimensions(first_frame.width(), first_frame.height(), max_width);
         let mut sink = Self {
             encoder: Encoder::with_api_config(
                 OpenH264API::from_source(),
@@ -1163,6 +1169,32 @@ impl VideoSink {
     }
 }
 
+fn video_dimensions(source_width: u32, source_height: u32, max_width: u32) -> (u32, u32) {
+    let source_width = source_width.max(1);
+    let source_height = source_height.max(1);
+    let (encoder_max_width, encoder_max_height) = if source_width >= source_height {
+        (3840, 2160)
+    } else {
+        (2160, 3840)
+    };
+    let max_width = if max_width > 0 {
+        max_width.min(encoder_max_width).max(2)
+    } else {
+        encoder_max_width
+    };
+    let scale = (max_width as f64 / source_width as f64)
+        .min(encoder_max_height as f64 / source_height as f64)
+        .min(1.0);
+    let even_dimension = |source: u32, maximum: u32| {
+        let dimension = ((source as f64 * scale).round() as u32).max(2).min(maximum);
+        dimension - dimension % 2
+    };
+    (
+        even_dimension(source_width, max_width),
+        even_dimension(source_height, encoder_max_height),
+    )
+}
+
 fn strip_start_code(nal: &[u8]) -> &[u8] {
     if nal.starts_with(&[0, 0, 0, 1]) {
         &nal[4..]
@@ -1195,6 +1227,27 @@ mod tests {
     fn video_output_uses_the_jpeg_stem_with_mp4_extension() {
         let output = Path::new("output/stack.jpg");
         assert_eq!(video_output_path(output), PathBuf::from("output/stack.mp4"));
+    }
+
+    #[test]
+    fn video_dimensions_fit_openh264_landscape_and_portrait_limits() {
+        assert_eq!(video_dimensions(5000, 3000, 0), (3600, 2160));
+        assert_eq!(video_dimensions(3000, 5000, 0), (2160, 3600));
+        assert_eq!(video_dimensions(8000, 3000, 1920), (1920, 720));
+    }
+
+    #[test]
+    fn frame_batches_respect_the_memory_estimate_and_worker_limit() {
+        assert_eq!(frame_batch_size((6000, 4000), 16, 1024), 2);
+        assert_eq!(frame_batch_size((6000, 4000), 16, 256), 1);
+        assert_eq!(frame_batch_size((1000, 1000), 4, 1024), 4);
+    }
+
+    #[test]
+    fn stack_previews_are_throttled_to_every_ten_frames() {
+        assert!(!should_emit_preview(9));
+        assert!(should_emit_preview(10));
+        assert!(should_emit_preview(20));
     }
 
     #[test]
@@ -1231,5 +1284,31 @@ mod tests {
         for (actual, expected) in pixel.into_iter().zip([210, 200, 220]) {
             assert!((actual as i16 - expected).abs() <= 20);
         }
+    }
+
+    #[test]
+    fn run_stack_respects_frame_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let input_dir = directory.path().join("frames");
+        std::fs::create_dir(&input_dir).unwrap();
+        for index in 0..3 {
+            RgbImage::from_pixel(8, 8, image::Rgb([index * 40, 0, 0]))
+                .save(input_dir.join(format!("frame-{index}.png")))
+                .unwrap();
+        }
+
+        let options = StackOptions {
+            input_dir,
+            output_path: directory.path().join("limited.jpg"),
+            limit: 2,
+            overwrite: true,
+            brightness_limit: BrightnessLimit::Disabled,
+            ..StackOptions::default()
+        };
+        let result = run_stack(&options, &AtomicBool::new(false), &|_| {})
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(result.processed_frames, 2);
     }
 }

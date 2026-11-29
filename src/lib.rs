@@ -2,6 +2,7 @@ pub mod cli;
 pub mod gui;
 pub mod image_io;
 pub mod motion;
+pub mod profile;
 pub mod stacker;
 
 use std::path::PathBuf;
@@ -21,6 +22,7 @@ pub struct StackOptions {
     pub brightness_limit: BrightnessLimit,
     pub brightness_boost: f32,
     pub threads: usize,
+    pub memory_limit_mb: usize,
     pub star_stabilize: bool,
     pub ground_stabilize: bool,
     pub ground_shear: bool,
@@ -114,13 +116,14 @@ impl Default for StackOptions {
             skip: false,
             save_jpg: false,
             save_steps: false,
-            brightness_limit: BrightnessLimit::Auto,
+            brightness_limit: BrightnessLimit::Disabled,
             brightness_boost: 1.0,
             threads: std::thread::available_parallelism()
                 .map(usize::from)
                 .unwrap_or(4),
+            memory_limit_mb: 1024,
             star_stabilize: false,
-            ground_stabilize: true,
+            ground_stabilize: false,
             ground_shear: false,
             smooth_radius: None,
             max_rotation_degrees: 5.0,
@@ -133,15 +136,24 @@ impl Default for StackOptions {
 }
 
 pub fn default_output_path(input_dir: &Path) -> PathBuf {
+    default_output_path_with_limit(input_dir, 0)
+}
+
+pub fn default_output_path_with_limit(input_dir: &Path, limit: usize) -> PathBuf {
     let folder_name = input_dir
         .file_name()
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| std::ffi::OsStr::new("stacked"))
         .to_string_lossy();
+    let output_name = if limit > 0 {
+        format!("{folder_name}.{limit}.jpg")
+    } else {
+        format!("{folder_name}.jpg")
+    };
     input_dir
         .parent()
         .unwrap_or_else(|| Path::new("."))
-        .join(format!("{folder_name}.jpg"))
+        .join(output_name)
 }
 
 /// Expands output path variables for the input directory and its parent.
@@ -182,6 +194,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stack_defaults_disable_brightness_filter_and_stabilization() {
+        let options = StackOptions::default();
+
+        assert_eq!(options.brightness_limit, BrightnessLimit::Disabled);
+        assert!(!options.ground_stabilize);
+        assert!(!options.star_stabilize);
+    }
+
+    #[test]
     fn default_output_is_a_sibling_named_after_the_source_folder() {
         let parent = tempfile::tempdir().unwrap();
         let input_dir = parent.path().join("Star Trail");
@@ -190,6 +211,21 @@ mod tests {
         assert_eq!(
             default_output_path(&input_dir),
             parent.path().join("Star Trail.jpg")
+        );
+    }
+
+    #[test]
+    fn limited_default_output_preserves_multi_dot_folder_name() {
+        let parent = tempfile::tempdir().unwrap();
+        let input_dir = parent.path().join("ABC.XYZ.PQR");
+
+        assert_eq!(
+            default_output_path_with_limit(&input_dir, 10),
+            parent.path().join("ABC.XYZ.PQR.10.jpg")
+        );
+        assert_eq!(
+            default_output_path_with_limit(&input_dir, 0),
+            parent.path().join("ABC.XYZ.PQR.jpg")
         );
     }
 

@@ -14,6 +14,7 @@ RAW decoding and development run in-process with the Rust `rawler` library. Imag
 - JPEG output with compatible EXIF metadata copied from the source sequence.
 - Optional progressive-trail or stabilized-frame MP4 output.
 - Parallel frame processing in memory-budgeted batches.
+- Configurable estimated memory limit for concurrent frame processing.
 - Live previews, progress, and brightness/motion diagnostics in the desktop app.
 
 ## Build
@@ -36,9 +37,11 @@ cargo run --release -- "path/to/frames"
 cargo run --release -- --no-splash
 ```
 
-Choose a folder containing a sequence, select an output path, and adjust processing options in the controls. You can also drag and drop an image folder onto the window. The preview, filmstrip, progress, and analysis panels update as work proceeds.
+Choose a folder containing a sequence, set an optional frame limit in the always-visible sequence controls, select an output path, and adjust processing options in the controls. Stabilization and brightness filtering are disabled by default. You can also drag and drop an image folder onto the window. The preview, filmstrip, progress, and analysis panels update as work proceeds.
 
-By default, the JPEG is saved beside the source folder as `<folder name>.jpg`; an enabled MP4 uses the same base name with `.mp4`. Custom paths accept `{source}` (full source path), `{parent}` (its parent), and `{folder}` or `{folder_name}` (its name). Angle-bracket aliases such as `<source>` and `<folder name>` are also supported.
+By default, the JPEG is saved beside the source folder as `<folder name>.jpg`; when a frame limit is set, the name includes it as `<folder name>.<limit>.jpg`. An enabled MP4 uses the same base name with `.mp4`. Custom paths accept `{source}` (full source path), `{parent}` (its parent), and `{folder}` or `{folder_name}` (its name). Angle-bracket aliases such as `<source>` and `<folder name>` are also supported.
+
+The desktop app saves its window layout, expanded sections, last selected folder and image, output path, and processing settings in `profile.json` under `.rawsuite-starstacker` in the user's home directory.
 
 ## Command line
 
@@ -69,8 +72,9 @@ Use `rawsuite-starstacker-cli --help` to see all flags. Common options:
 | `--overwrite` | Replace the requested output if it already exists. Without this or `--skip`, a unique output name is chosen. |
 | `--skip` | Do not process when the requested output already exists. |
 | `--threads <count>` | Number of parallel image-processing threads. Defaults to available CPU parallelism. |
+| `--memory-limit <MiB>` | Estimated memory budget for concurrent frame processing; defaults to `1024`. |
 | `--bright <factor>` | Brightness multiplier applied to developed frames; default is `1.0`. |
-| `--brightness-limit <auto\|none\|0..1>` | Filter frames by mean brightness. `auto` is the default; `none` disables filtering. |
+| `--brightness-limit <auto\|none\|0..1>` | Filter frames by mean brightness. `none` is the default; `auto` enables automatic filtering. |
 | `--ground-stabilize` | Stabilize the landscape using motion estimated from the lower part of the image. |
 | `--ground-shear` | Also correct small horizontal shear during ground stabilization. |
 | `--star-stabilize` | Track the brightest point and stabilize around its motion. |
@@ -81,7 +85,7 @@ Use `rawsuite-starstacker-cli --help` to see all flags. Common options:
 | `--save-jpg` | Export decoded, corrected source frames as JPEGs into a sibling `_jpg` folder. |
 | `--video [trail\|no-trail]` | Export an MP4. `trail` shows the stack growing; `no-trail` exports individual frames. |
 | `--fps <count>` | MP4 frame rate; default is `30`. |
-| `--video-width <pixels>` | Maximum MP4 width; default is `3840`. Use `0` to retain the source width. |
+| `--video-width <pixels>` | Maximum MP4 width; default is `3840`. Use `0` for the largest size supported by the encoder; output is constrained to 3840x2160 landscape or 2160x3840 portrait. |
 
 Supported raster formats include JPEG, PNG, and TIFF. RAW extensions are provided by the in-process Rawler decoder.
 

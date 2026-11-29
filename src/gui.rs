@@ -1,8 +1,9 @@
 use std::{
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -16,8 +17,9 @@ use image::RgbImage;
 
 use crate::{
     BrightnessAnalytics, BrightnessLimit, MotionAnalytics, ProgressEvent, StackEvent, StackOptions,
-    StackResult, VideoMode, default_output_path,
+    StackResult, VideoMode, default_output_path, default_output_path_with_limit,
     image_io::{decode_thumbnail, is_supported_image},
+    profile::{UserProfile, load_user_profile, save_user_profile},
     resolve_output_path_variables,
     stacker::run_stack,
 };
@@ -31,9 +33,32 @@ enum AppTab {
     Logs,
 }
 
+impl AppTab {
+    fn from_profile_index(index: usize) -> Self {
+        match index {
+            1 => Self::Brightness,
+            2 => Self::Motion,
+            3 => Self::Output,
+            4 => Self::Logs,
+            _ => Self::Preview,
+        }
+    }
+
+    fn profile_index(self) -> usize {
+        match self {
+            Self::Preview => 0,
+            Self::Brightness => 1,
+            Self::Motion => 2,
+            Self::Output => 3,
+            Self::Logs => 4,
+        }
+    }
+}
+
 enum UiMessage {
     Stack(StackEvent),
     InputPreview(PathBuf, Result<RgbImage, String>),
+    Thumbnail(u64, PathBuf, Result<RgbImage, String>),
 }
 
 pub struct StarTrailApp {
@@ -44,9 +69,15 @@ pub struct StarTrailApp {
     output_touched: bool,
     files: Vec<PathBuf>,
     selected_file: Option<PathBuf>,
+    thumbnails: HashMap<PathBuf, TextureHandle>,
+    thumbnail_errors: HashMap<PathBuf, String>,
+    thumbnail_requests: HashSet<PathBuf>,
+    thumbnail_sender: Sender<(u64, PathBuf)>,
+    thumbnail_generation: Arc<AtomicU64>,
     input_preview: Option<TextureHandle>,
     stack_preview: Option<TextureHandle>,
     active_tab: AppTab,
+    section_open_states: BTreeMap<String, bool>,
     limit: String,
     overwrite: bool,
     skip: bool,
@@ -62,6 +93,7 @@ pub struct StarTrailApp {
     brightness_mode: usize,
     brightness_threshold: f32,
     threads: usize,
+    memory_limit_mb: usize,
     video_enabled: bool,
     video_mode: usize,
     video_fps: u32,
@@ -80,6 +112,9 @@ pub struct StarTrailApp {
     show_about: bool,
     splash_started_at: Instant,
     splash_logo: TextureHandle,
+    profile: UserProfile,
+    profile_dirty: bool,
+    last_profile_save: Instant,
 }
 
 impl StarTrailApp {
@@ -87,42 +122,90 @@ impl StarTrailApp {
         context: &eframe::CreationContext<'_>,
         skip_splash: bool,
         initial_folder: Option<PathBuf>,
+        profile: UserProfile,
+        profile_warning: Option<String>,
     ) -> Self {
         context.egui_ctx.set_visuals(egui::Visuals::dark());
         let splash_logo = load_splash_logo(&context.egui_ctx);
         let (sender, receiver) = unbounded();
+        let (thumbnail_sender, thumbnail_receiver) = unbounded::<(u64, PathBuf)>();
+        let thumbnail_generation = Arc::new(AtomicU64::new(0));
+        let worker_generation = Arc::clone(&thumbnail_generation);
+        let thumbnail_result_sender = sender.clone();
+        thread::spawn(move || {
+            while let Ok((generation, path)) = thumbnail_receiver.recv() {
+                if generation != worker_generation.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let image = decode_thumbnail(&path, 128).map_err(|error| format!("{error:#}"));
+                if generation != worker_generation.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if thumbnail_result_sender
+                    .send(UiMessage::Thumbnail(generation, path, image))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let startup_folder = initial_folder
+            .clone()
+            .or_else(|| profile.last_folder.clone());
+        let same_saved_folder = initial_folder
+            .as_ref()
+            .map(|folder| profile.last_folder.as_ref() == Some(folder))
+            .unwrap_or(true);
+        let output_touched = profile.output_touched && same_saved_folder;
         let mut app = Self {
             sender,
             receiver,
-            source_path: String::new(),
-            output_path: String::new(),
-            output_touched: false,
+            source_path: profile
+                .last_folder
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            output_path: if output_touched {
+                profile.output_path.clone()
+            } else {
+                String::new()
+            },
+            output_touched,
             files: Vec::new(),
-            selected_file: None,
+            selected_file: if same_saved_folder {
+                profile.last_selected_file.clone()
+            } else {
+                None
+            },
+            thumbnails: HashMap::new(),
+            thumbnail_errors: HashMap::new(),
+            thumbnail_requests: HashSet::new(),
+            thumbnail_sender,
+            thumbnail_generation,
             input_preview: None,
             stack_preview: None,
-            active_tab: AppTab::Preview,
-            limit: "0".into(),
-            overwrite: false,
-            skip: false,
-            save_steps: false,
-            save_jpg: false,
-            ground_stabilize: true,
-            ground_shear: false,
-            star_stabilize: false,
-            max_rotation: 5.0,
-            motion_width: 1500,
-            smooth_radius: "Auto".into(),
-            brightness_boost: 1.0,
-            brightness_mode: 0,
-            brightness_threshold: 0.9,
-            threads: std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(4),
-            video_enabled: false,
-            video_mode: 0,
-            video_fps: 30,
-            video_width: 3840,
+            active_tab: AppTab::from_profile_index(profile.active_tab),
+            section_open_states: profile.section_open_states.clone(),
+            limit: profile.limit.clone(),
+            overwrite: profile.overwrite,
+            skip: profile.skip,
+            save_steps: profile.save_steps,
+            save_jpg: profile.save_jpg,
+            ground_stabilize: profile.ground_stabilize,
+            ground_shear: profile.ground_shear,
+            star_stabilize: profile.star_stabilize,
+            max_rotation: profile.max_rotation,
+            motion_width: profile.motion_width,
+            smooth_radius: profile.smooth_radius.clone(),
+            brightness_boost: profile.brightness_boost,
+            brightness_mode: profile.brightness_mode,
+            brightness_threshold: profile.brightness_threshold,
+            threads: profile.threads.max(1),
+            memory_limit_mb: profile.memory_limit_mb.max(1),
+            video_enabled: profile.video_enabled,
+            video_mode: profile.video_mode,
+            video_fps: profile.video_fps.max(1),
+            video_width: profile.video_width,
             running: false,
             cancellation: Arc::new(AtomicBool::new(false)),
             progress: None,
@@ -132,13 +215,16 @@ impl StarTrailApp {
             logs: Vec::new(),
             status: "Choose an image folder or drop one here to get started.".into(),
             status_error: false,
-            center_on_startup: true,
+            center_on_startup: profile.window_pos.is_none(),
             show_splash: !skip_splash,
             show_about: false,
             splash_started_at: Instant::now(),
             splash_logo,
+            profile,
+            profile_dirty: false,
+            last_profile_save: Instant::now(),
         };
-        if let Some(folder) = initial_folder {
+        if let Some(folder) = startup_folder {
             if folder.is_dir() {
                 app.load_directory(&folder);
             } else {
@@ -149,6 +235,12 @@ impl StarTrailApp {
                     ),
                     true,
                 );
+            }
+        }
+        if let Some(warning) = profile_warning {
+            app.log(format!("Profile warning: {warning}"));
+            if !app.status_error {
+                app.set_status(warning, true);
             }
         }
         app
@@ -247,6 +339,10 @@ impl StarTrailApp {
     }
 
     fn load_directory(&mut self, directory: &Path) {
+        self.thumbnail_generation.fetch_add(1, Ordering::Relaxed);
+        self.thumbnails.clear();
+        self.thumbnail_errors.clear();
+        self.thumbnail_requests.clear();
         self.source_path = directory.display().to_string();
         let read_dir = match std::fs::read_dir(directory) {
             Ok(entries) => entries,
@@ -261,8 +357,11 @@ impl StarTrailApp {
             .filter(|path| path.is_file() && is_supported_image(path))
             .collect();
         files.sort();
+        let preferred_selection = self.selected_file.take();
         self.files = files;
-        self.selected_file = self.files.first().cloned();
+        self.selected_file = preferred_selection
+            .filter(|path| self.files.contains(path))
+            .or_else(|| self.files.first().cloned());
         self.input_preview = None;
         self.stack_preview = None;
         self.result = None;
@@ -285,7 +384,98 @@ impl StarTrailApp {
     fn update_default_output(&mut self) {
         let source = PathBuf::from(&self.source_path);
         if source.is_dir() {
-            self.output_path = default_output_path(&source).display().to_string();
+            let output = match self.limit.trim().parse::<usize>() {
+                Ok(limit) => default_output_path_with_limit(&source, limit),
+                Err(_) => default_output_path(&source),
+            };
+            self.output_path = output.display().to_string();
+        }
+    }
+
+    fn section_is_open(&self, key: &str) -> bool {
+        self.section_open_states.get(key).copied().unwrap_or(true)
+    }
+
+    fn sync_section_open_state(
+        &mut self,
+        context: &egui::Context,
+        header_id: egui::Id,
+        key: &str,
+        fallback: bool,
+    ) {
+        let is_open = egui::collapsing_header::CollapsingState::load(context, header_id)
+            .map(|state| state.is_open())
+            .unwrap_or(fallback);
+        self.section_open_states.insert(key.to_string(), is_open);
+    }
+
+    fn profile_snapshot(&self, context: &egui::Context) -> UserProfile {
+        let mut profile = self.profile.clone();
+        context.input(|input| {
+            let viewport = input.viewport();
+            if let Some(maximized) = viewport.maximized {
+                profile.maximized = maximized;
+            }
+            if !profile.maximized {
+                if let Some(inner) = viewport.inner_rect {
+                    if inner.width() >= 300.0 && inner.height() >= 200.0 {
+                        profile.window_size = [inner.width(), inner.height()];
+                    }
+                }
+                if let Some(outer) = viewport.outer_rect {
+                    profile.window_pos = Some([outer.min.x, outer.min.y]);
+                }
+            }
+        });
+        profile.last_folder = if self.source_path.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(self.source_path.trim()))
+        };
+        profile.last_selected_file = self.selected_file.clone();
+        profile.output_path = self.output_path.clone();
+        profile.output_touched = self.output_touched;
+        profile.limit = self.limit.clone();
+        profile.overwrite = self.overwrite;
+        profile.skip = self.skip;
+        profile.save_steps = self.save_steps;
+        profile.save_jpg = self.save_jpg;
+        profile.ground_stabilize = self.ground_stabilize;
+        profile.ground_shear = self.ground_shear;
+        profile.star_stabilize = self.star_stabilize;
+        profile.max_rotation = self.max_rotation;
+        profile.motion_width = self.motion_width;
+        profile.smooth_radius = self.smooth_radius.clone();
+        profile.brightness_boost = self.brightness_boost;
+        profile.brightness_mode = self.brightness_mode;
+        profile.brightness_threshold = self.brightness_threshold;
+        profile.threads = self.threads;
+        profile.memory_limit_mb = self.memory_limit_mb;
+        profile.video_enabled = self.video_enabled;
+        profile.video_mode = self.video_mode;
+        profile.video_fps = self.video_fps;
+        profile.video_width = self.video_width;
+        profile.active_tab = self.active_tab.profile_index();
+        profile.section_open_states = self.section_open_states.clone();
+        profile
+    }
+
+    fn sync_user_profile(&mut self, context: &egui::Context, force_save: bool) {
+        let next = self.profile_snapshot(context);
+        if next != self.profile {
+            self.profile = next;
+            self.profile_dirty = true;
+        }
+        if force_save
+            || (self.profile_dirty && self.last_profile_save.elapsed() >= Duration::from_secs(2))
+        {
+            match save_user_profile(&self.profile) {
+                Ok(()) => self.profile_dirty = false,
+                Err(error) => {
+                    self.set_status(format!("Could not save user profile: {error:#}"), true);
+                }
+            }
+            self.last_profile_save = Instant::now();
         }
     }
 
@@ -295,6 +485,20 @@ impl StarTrailApp {
             let image = decode_thumbnail(&path, 1600).map_err(|error| format!("{error:#}"));
             let _ = sender.send(UiMessage::InputPreview(path, image));
         });
+    }
+
+    fn request_thumbnail(&mut self, path: &Path) {
+        if self.thumbnail_requests.insert(path.to_path_buf()) {
+            let generation = self.thumbnail_generation.load(Ordering::Relaxed);
+            if self
+                .thumbnail_sender
+                .send((generation, path.to_path_buf()))
+                .is_err()
+            {
+                self.thumbnail_requests.remove(path);
+                self.set_status("Thumbnail worker is unavailable.".into(), true);
+            }
+        }
     }
 
     fn choose_source_folder(&mut self) {
@@ -380,6 +584,7 @@ impl StarTrailApp {
             brightness_limit,
             brightness_boost: self.brightness_boost,
             threads: self.threads.max(1),
+            memory_limit_mb: self.memory_limit_mb.max(1),
             star_stabilize: self.star_stabilize,
             ground_stabilize: self.ground_stabilize,
             ground_shear: self.ground_shear,
@@ -444,6 +649,21 @@ impl StarTrailApp {
                         }
                     }
                 }
+                UiMessage::Thumbnail(generation, path, image) => {
+                    if generation == self.thumbnail_generation.load(Ordering::Relaxed) {
+                        match image {
+                            Ok(image) => {
+                                self.thumbnails.insert(
+                                    path,
+                                    upload_texture(context, "sequence-thumbnail", &image),
+                                );
+                            }
+                            Err(error) => {
+                                self.thumbnail_errors.insert(path, error);
+                            }
+                        }
+                    }
+                }
                 UiMessage::Stack(StackEvent::Progress(progress)) => {
                     self.status = progress.message.clone();
                     self.status_error = false;
@@ -484,9 +704,8 @@ impl StarTrailApp {
                         format!("Saved output: {}", result.output_path.display())
                     };
                     self.status_error = false;
-                    self.output_path = result.output_path.display().to_string();
-                    if !self.output_touched {
-                        self.output_touched = true;
+                    if self.output_touched {
+                        self.output_path = result.output_path.display().to_string();
                     }
                     self.result = Some(result);
                     self.active_tab = AppTab::Output;
@@ -518,6 +737,7 @@ impl StarTrailApp {
     }
 
     fn draw_controls(&mut self, root_ui: &mut egui::Ui) {
+        let context = root_ui.ctx().clone();
         egui::Panel::left("controls")
             .resizable(true)
             .default_size(345.0)
@@ -544,6 +764,20 @@ impl StarTrailApp {
                     }
                     ui.label(format!("{} images", self.files.len()));
                 });
+                ui.horizontal(|ui| {
+                    ui.label("Frame limit");
+                    let limit_changed = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.limit)
+                                .hint_text("0 = all")
+                                .desired_width(80.0),
+                        )
+                        .changed();
+                    if limit_changed && !self.output_touched {
+                        self.update_default_output();
+                    }
+                    ui.label("0 processes all");
+                });
                 ui.add_space(10.0);
 
                 let action_footer_height = if self.running { 100.0 } else { 52.0 };
@@ -554,145 +788,211 @@ impl StarTrailApp {
                     .max_height(settings_scroll_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.collapsing("Output", |ui| {
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.output_path)
-                                        .hint_text("Output .jpg ({source}, {parent}, {folder})")
-                                        .desired_width(195.0),
-                                )
-                                .changed()
-                                .then(|| self.output_touched = true);
-                                if ui.button("Save as…").clicked() {
-                                    self.choose_output_file();
-                                }
+                        let output_open = self.section_is_open("output");
+                        let output_header = egui::CollapsingHeader::new("Output")
+                            .id_salt(("starstacker-section", "output"))
+                            .default_open(output_open)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.output_path)
+                                            .hint_text("Output .jpg ({source}, {parent}, {folder})")
+                                            .desired_width(195.0),
+                                    )
+                                    .changed()
+                                    .then(|| self.output_touched = true);
+                                    if ui.button("Save as…").clicked() {
+                                        self.choose_output_file();
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut self.overwrite, "Overwrite");
+                                    ui.checkbox(&mut self.skip, "Skip if exists");
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut self.save_steps, "Save steps");
+                                    ui.checkbox(&mut self.save_jpg, "Export frames");
+                                });
                             });
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut self.overwrite, "Overwrite");
-                                ui.checkbox(&mut self.skip, "Skip if exists");
-                            });
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut self.save_steps, "Save steps");
-                                ui.checkbox(&mut self.save_jpg, "Export frames");
-                            });
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.limit)
-                                    .hint_text("0 = all frames")
-                                    .desired_width(120.0),
-                            );
-                            ui.label("Frame limit (0 processes the full sequence)");
-                        });
+                        self.sync_section_open_state(
+                            &context,
+                            output_header.header_response.id,
+                            "output",
+                            output_open,
+                        );
 
-                        ui.collapsing("Stabilization", |ui| {
-                            let ground_changed = ui
-                                .checkbox(&mut self.ground_stabilize, "Ground stabilization")
-                                .changed();
-                            ui.checkbox(&mut self.ground_shear, "Minor shear correction");
-                            let star_changed = ui
-                                .checkbox(&mut self.star_stabilize, "Star tracking stabilization")
-                                .changed();
-                            if ground_changed || star_changed {
-                                self.update_default_output();
-                            }
-                            ui.add(
-                                egui::Slider::new(&mut self.max_rotation, 0.0..=10.0)
-                                    .text("Max rotation °"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut self.motion_width, 256..=3000)
-                                    .text("Motion width"),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label("Smoothing radius");
-                                let response = ui.add(
-                                    egui::TextEdit::singleline(&mut self.smooth_radius)
-                                        .desired_width(80.0),
-                                );
-                                if response.changed() {
+                        let stabilization_open = self.section_is_open("stabilization");
+                        let stabilization_header = egui::CollapsingHeader::new("Stabilization")
+                            .id_salt(("starstacker-section", "stabilization"))
+                            .default_open(stabilization_open)
+                            .show(ui, |ui| {
+                                let ground_changed = ui
+                                    .checkbox(&mut self.ground_stabilize, "Ground stabilization")
+                                    .changed();
+                                ui.checkbox(&mut self.ground_shear, "Minor shear correction");
+                                let star_changed = ui
+                                    .checkbox(
+                                        &mut self.star_stabilize,
+                                        "Star tracking stabilization",
+                                    )
+                                    .changed();
+                                if ground_changed || star_changed {
                                     self.update_default_output();
                                 }
-                            });
-                        });
-
-                        ui.collapsing("Brightness and filtering", |ui| {
-                            ui.add(
-                                egui::Slider::new(&mut self.brightness_boost, 0.5..=3.0)
-                                    .text("Brightness boost"),
-                            );
-                            egui::ComboBox::from_id_salt("brightness-mode")
-                                .selected_text(match self.brightness_mode {
-                                    0 => "Automatic cutoff",
-                                    1 => "Disabled",
-                                    _ => "Manual cutoff",
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut self.brightness_mode,
-                                        0,
-                                        "Automatic cutoff",
-                                    );
-                                    ui.selectable_value(&mut self.brightness_mode, 1, "Disabled");
-                                    ui.selectable_value(
-                                        &mut self.brightness_mode,
-                                        2,
-                                        "Manual cutoff",
-                                    );
-                                });
-                            if self.brightness_mode == 2 {
                                 ui.add(
-                                    egui::Slider::new(&mut self.brightness_threshold, 0.1..=1.0)
-                                        .text("Mean brightness limit"),
+                                    egui::Slider::new(&mut self.max_rotation, 0.0..=10.0)
+                                        .text("Max rotation °"),
                                 );
-                            }
-                        });
+                                ui.add(
+                                    egui::Slider::new(&mut self.motion_width, 256..=3000)
+                                        .text("Motion width"),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.label("Smoothing radius");
+                                    let response = ui.add(
+                                        egui::TextEdit::singleline(&mut self.smooth_radius)
+                                            .desired_width(80.0),
+                                    );
+                                    if response.changed() {
+                                        self.update_default_output();
+                                    }
+                                });
+                            });
+                        self.sync_section_open_state(
+                            &context,
+                            stabilization_header.header_response.id,
+                            "stabilization",
+                            stabilization_open,
+                        );
 
-                        ui.collapsing("Video export", |ui| {
-                            ui.checkbox(&mut self.video_enabled, "Create MP4");
-                            if self.video_enabled {
-                                egui::ComboBox::from_id_salt("video-mode")
-                                    .selected_text(if self.video_mode == 0 {
-                                        "Growing trail"
-                                    } else {
-                                        "Stabilized sequence"
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.video_mode,
-                                            0,
-                                            "Growing trail",
+                        let brightness_open = self.section_is_open("brightness");
+                        let brightness_header =
+                            egui::CollapsingHeader::new("Brightness and filtering")
+                                .id_salt(("starstacker-section", "brightness"))
+                                .default_open(brightness_open)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Slider::new(&mut self.brightness_boost, 0.5..=3.0)
+                                            .text("Brightness boost"),
+                                    );
+                                    egui::ComboBox::from_id_salt("brightness-mode")
+                                        .selected_text(match self.brightness_mode {
+                                            0 => "Automatic cutoff",
+                                            1 => "Disabled",
+                                            _ => "Manual cutoff",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut self.brightness_mode,
+                                                0,
+                                                "Automatic cutoff",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.brightness_mode,
+                                                1,
+                                                "Disabled",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.brightness_mode,
+                                                2,
+                                                "Manual cutoff",
+                                            );
+                                        });
+                                    if self.brightness_mode == 2 {
+                                        ui.add(
+                                            egui::Slider::new(
+                                                &mut self.brightness_threshold,
+                                                0.1..=1.0,
+                                            )
+                                            .text("Mean brightness limit"),
                                         );
-                                        ui.selectable_value(
-                                            &mut self.video_mode,
-                                            1,
-                                            "Stabilized sequence",
-                                        );
-                                    });
-                                ui.add(egui::Slider::new(&mut self.video_fps, 1..=60).text("FPS"));
-                                egui::ComboBox::from_id_salt("video-width")
-                                    .selected_text(match self.video_width {
-                                        1920 => "1080p",
-                                        0 => "Original size",
-                                        _ => "4K",
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut self.video_width, 3840, "4K");
-                                        ui.selectable_value(&mut self.video_width, 1920, "1080p");
-                                        ui.selectable_value(
-                                            &mut self.video_width,
-                                            0,
-                                            "Original size",
-                                        );
-                                    });
-                            }
-                        });
+                                    }
+                                });
+                        self.sync_section_open_state(
+                            &context,
+                            brightness_header.header_response.id,
+                            "brightness",
+                            brightness_open,
+                        );
 
-                        ui.collapsing("Performance", |ui| {
-                            ui.add(
-                                egui::Slider::new(&mut self.threads, 1..=128)
-                                    .text("Worker threads"),
-                            );
-                            ui.label("Large RAW batches are memory-bounded automatically.");
-                        });
+                        let video_open = self.section_is_open("video");
+                        let video_header = egui::CollapsingHeader::new("Video export")
+                            .id_salt(("starstacker-section", "video"))
+                            .default_open(video_open)
+                            .show(ui, |ui| {
+                                ui.checkbox(&mut self.video_enabled, "Create MP4");
+                                if self.video_enabled {
+                                    egui::ComboBox::from_id_salt("video-mode")
+                                        .selected_text(if self.video_mode == 0 {
+                                            "Growing trail"
+                                        } else {
+                                            "Stabilized sequence"
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut self.video_mode,
+                                                0,
+                                                "Growing trail",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.video_mode,
+                                                1,
+                                                "Stabilized sequence",
+                                            );
+                                        });
+                                    ui.add(
+                                        egui::Slider::new(&mut self.video_fps, 1..=60).text("FPS"),
+                                    );
+                                    egui::ComboBox::from_id_salt("video-width")
+                                        .selected_text(match self.video_width {
+                                            1920 => "1080p",
+                                            0 => "Original size",
+                                            _ => "4K",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut self.video_width, 3840, "4K");
+                                            ui.selectable_value(
+                                                &mut self.video_width,
+                                                1920,
+                                                "1080p",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.video_width,
+                                                0,
+                                                "Original size",
+                                            );
+                                        });
+                                }
+                            });
+                        self.sync_section_open_state(
+                            &context,
+                            video_header.header_response.id,
+                            "video",
+                            video_open,
+                        );
+
+                        let performance_open = self.section_is_open("performance");
+                        let performance_header = egui::CollapsingHeader::new("Performance")
+                            .id_salt(("starstacker-section", "performance"))
+                            .default_open(performance_open)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Slider::new(&mut self.threads, 1..=128)
+                                        .text("Worker threads"),
+                                );
+                                ui.label("Large RAW batches are memory-bounded automatically.");
+                                ui.add(
+                                    egui::Slider::new(&mut self.memory_limit_mb, 64..=16384)
+                                        .text("Estimated memory limit")
+                                        .suffix(" MiB"),
+                                );
+                            });
+                        self.sync_section_open_state(
+                            &context,
+                            performance_header.header_response.id,
+                            "performance",
+                            performance_open,
+                        );
                     });
 
                 ui.add_space(10.0);
@@ -765,7 +1065,7 @@ impl StarTrailApp {
         ui.separator();
         let preview = self.stack_preview.as_ref().or(self.input_preview.as_ref());
         let available = ui.available_size();
-        let preview_height = (available.y - 118.0).max(120.0);
+        let preview_height = (available.y - 196.0).max(80.0);
         ui.allocate_ui_with_layout(
             egui::vec2(available.x, preview_height),
             egui::Layout::centered_and_justified(egui::Direction::TopDown),
@@ -792,18 +1092,65 @@ impl StarTrailApp {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    for (index, path) in self.files.iter().enumerate() {
+                    for index in 0..self.files.len() {
+                        let path = self.files[index].clone();
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        let label = format!("{:04}  {}", index + 1, shorten(&name, 22));
-                        let selected = self.selected_file.as_ref() == Some(path);
-                        if ui
-                            .selectable_label(selected, label)
-                            .on_hover_text(name)
-                            .clicked()
-                        {
-                            self.selected_file = Some(path.clone());
-                            self.request_preview(path.clone());
-                        }
+                        let selected = self.selected_file.as_ref() == Some(&path);
+                        ui.vertical(|ui| {
+                            let (_, image_rect) = ui.allocate_space(egui::vec2(148.0, 84.0));
+                            if ui.is_rect_visible(image_rect)
+                                && !self.thumbnails.contains_key(&path)
+                                && !self.thumbnail_errors.contains_key(&path)
+                            {
+                                self.request_thumbnail(&path);
+                            }
+                            let image_clicked = if let Some(texture) = self.thumbnails.get(&path) {
+                                let image_size = fit_texture(texture, image_rect.size());
+                                let fitted_rect =
+                                    egui::Rect::from_center_size(image_rect.center(), image_size);
+                                ui.put(
+                                    fitted_rect,
+                                    egui::Image::new((texture.id(), image_size))
+                                        .fit_to_exact_size(image_size)
+                                        .sense(egui::Sense::click()),
+                                )
+                                .clicked()
+                            } else {
+                                ui.painter().rect_filled(
+                                    image_rect,
+                                    3.0,
+                                    Color32::from_rgb(35, 40, 50),
+                                );
+                                let placeholder = if self.thumbnail_errors.contains_key(&path) {
+                                    "Unavailable"
+                                } else {
+                                    "Loading..."
+                                };
+                                ui.painter().text(
+                                    image_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    placeholder,
+                                    FontId::proportional(11.0),
+                                    Color32::GRAY,
+                                );
+                                false
+                            };
+                            let response = ui
+                                .add_sized(
+                                    [148.0, 38.0],
+                                    egui::Button::selectable(
+                                        selected,
+                                        format!("{:04} {}", index + 1, shorten(&name, 24)),
+                                    )
+                                    .wrap(),
+                                )
+                                .on_hover_text(name);
+                            if image_clicked || response.clicked() {
+                                self.selected_file = Some(path.clone());
+                                self.request_preview(path.clone());
+                            }
+                        });
+                        ui.add_space(4.0);
                     }
                 });
             });
@@ -967,6 +1314,8 @@ impl eframe::App for StarTrailApp {
         }
         if self.show_splash {
             self.render_splash(root_ui);
+            let closing = context.input(|input| input.viewport().close_requested());
+            self.sync_user_profile(&context, closing);
             return;
         }
         egui::Panel::top("app-header").show(root_ui, |ui| {
@@ -1034,7 +1383,15 @@ impl eframe::App for StarTrailApp {
                 });
             self.show_about = open;
         }
+        let closing = context.input(|input| input.viewport().close_requested());
+        self.sync_user_profile(&context, closing);
         context.request_repaint_after(Duration::from_millis(100));
+    }
+
+    fn on_exit(&mut self) {
+        if let Err(error) = save_user_profile(&self.profile) {
+            eprintln!("Could not save StarStacker user profile: {error:#}");
+        }
     }
 }
 
@@ -1067,6 +1424,7 @@ fn load_splash_logo(context: &egui::Context) -> TextureHandle {
 }
 
 pub fn run(skip_splash: bool, initial_folder: Option<PathBuf>) -> eframe::Result<()> {
+    let (profile, profile_warning) = load_user_profile();
     let icon_image =
         image::load_from_memory(include_bytes!("../assets/icons/rawsuite-starstacker.png"))
             .expect("embedded StarStacker icon must be a valid image")
@@ -1077,12 +1435,20 @@ pub fn run(skip_splash: bool, initial_folder: Option<PathBuf>) -> eframe::Result
         width,
         height,
     });
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("RawSuite - StarStacker")
+        .with_inner_size(profile.window_size)
+        .with_min_inner_size([1050.0, 680.0])
+        .with_maximized(profile.maximized)
+        .with_icon(icon);
+    if !profile.maximized {
+        if let Some([x, y]) = profile.window_pos {
+            viewport = viewport.with_position(egui::pos2(x, y));
+        }
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("RawSuite - StarStacker")
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([1050.0, 680.0])
-            .with_icon(icon),
+        viewport,
+        centered: profile.window_pos.is_none(),
         ..Default::default()
     };
 
@@ -1094,6 +1460,8 @@ pub fn run(skip_splash: bool, initial_folder: Option<PathBuf>) -> eframe::Result
                 context,
                 skip_splash,
                 initial_folder,
+                profile,
+                profile_warning,
             )))
         }),
     )
