@@ -54,6 +54,11 @@ pub fn decode_rgb(path: &Path, brightness: f32) -> Result<RgbImage> {
     };
 
     image = apply_orientation(image, orientation);
+    apply_brightness_boost(&mut image, brightness);
+    Ok(image)
+}
+
+pub fn apply_brightness_boost(image: &mut RgbImage, brightness: f32) {
     if (brightness - 1.0).abs() > f32::EPSILON {
         image.as_mut().par_chunks_exact_mut(3).for_each(|pixel| {
             for channel in pixel {
@@ -61,7 +66,6 @@ pub fn decode_rgb(path: &Path, brightness: f32) -> Result<RgbImage> {
             }
         });
     }
-    Ok(image)
 }
 
 pub fn decode_thumbnail(path: &Path, max_edge: u32) -> Result<RgbImage> {
@@ -341,6 +345,15 @@ mod tests {
     fn thumbnail_preserves_aspect_ratio() {
         let image = RgbImage::from_pixel(800, 400, image::Rgb([1, 2, 3]));
         assert_eq!(resize_rgb(&image, 200).dimensions(), (200, 100));
+    }
+
+    #[test]
+    fn brightness_boost_scales_and_clamps_channels() {
+        let mut image = RgbImage::from_pixel(1, 1, image::Rgb([40, 100, 200]));
+
+        apply_brightness_boost(&mut image, 1.5);
+
+        assert_eq!(image.get_pixel(0, 0).0, [60, 150, 255]);
     }
 
     #[test]

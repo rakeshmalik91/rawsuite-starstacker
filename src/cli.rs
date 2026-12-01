@@ -100,6 +100,7 @@ pub fn run() -> Result<()> {
         input_dir,
         output_path,
         limit: cli.limit,
+        live_preview: true,
         overwrite: cli.overwrite,
         skip: cli.skip,
         save_jpg: cli.save_jpg,

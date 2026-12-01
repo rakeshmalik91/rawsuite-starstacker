@@ -40,61 +40,51 @@ pub fn phase_correlation(
         return None;
     }
 
-    let len = width as usize * height as usize;
-    let ref_mean = reference
-        .as_raw()
-        .iter()
-        .map(|value| *value as f32)
-        .sum::<f32>()
-        / len as f32;
-    let curr_mean = current
-        .as_raw()
-        .iter()
-        .map(|value| *value as f32)
-        .sum::<f32>()
-        / len as f32;
-    let mut ref_fft = Vec::with_capacity(len);
-    let mut curr_fft = Vec::with_capacity(len);
+    let width = width as usize;
+    let height = height as usize;
+    let dft_width = optimal_dft_size(width);
+    let dft_height = optimal_dft_size(height);
+    let len = dft_width * dft_height;
+    let mut ref_fft = vec![Complex32::default(); len];
+    let mut curr_fft = vec![Complex32::default(); len];
     for y in 0..height {
         let wy = if use_hann_window {
-            hann(y, height)
+            hann(y as u32, height as u32)
         } else {
             1.0
         };
         for x in 0..width {
-            let wx = if use_hann_window { hann(x, width) } else { 1.0 };
+            let wx = if use_hann_window {
+                hann(x as u32, width as u32)
+            } else {
+                1.0
+            };
             let window = wx * wy;
-            ref_fft.push(Complex32::new(
-                (reference.get_pixel(x, y).0[0] as f32 - ref_mean) * window,
+            ref_fft[y * dft_width + x] = Complex32::new(
+                reference.get_pixel(x as u32, y as u32).0[0] as f32 * window,
                 0.0,
-            ));
-            curr_fft.push(Complex32::new(
-                (current.get_pixel(x, y).0[0] as f32 - curr_mean) * window,
+            );
+            curr_fft[y * dft_width + x] = Complex32::new(
+                current.get_pixel(x as u32, y as u32).0[0] as f32 * window,
                 0.0,
-            ));
+            );
         }
     }
 
-    fft_2d(&mut ref_fft, width as usize, height as usize, false);
-    fft_2d(&mut curr_fft, width as usize, height as usize, false);
+    fft_2d(&mut ref_fft, dft_width, dft_height, false);
+    fft_2d(&mut curr_fft, dft_width, dft_height, false);
 
     for (reference, current) in ref_fft.iter_mut().zip(curr_fft) {
-        let cross = reference.conj() * current;
+        let cross = *reference * current.conj();
         let magnitude = cross.norm();
-        *reference = if magnitude > 1e-8 {
-            cross / magnitude
-        } else {
-            Complex32::new(0.0, 0.0)
-        };
+        *reference = cross / (magnitude + f32::EPSILON);
     }
-    fft_2d(&mut ref_fft, width as usize, height as usize, true);
+    fft_2d(&mut ref_fft, dft_width, dft_height, true);
 
     let mut max_index = 0;
     let mut max_value = f32::MIN;
-    let mut sum_abs = 0.0_f32;
     for (index, value) in ref_fft.iter().enumerate() {
         let real = value.re;
-        sum_abs += real.abs();
         if real > max_value {
             max_value = real;
             max_index = index;
@@ -104,19 +94,14 @@ pub fn phase_correlation(
         return None;
     }
 
-    let px = max_index % width as usize;
-    let py = max_index / width as usize;
-    let center = max_value;
-    let left = ref_fft[py * width as usize + (px + width as usize - 1) % width as usize].re;
-    let right = ref_fft[py * width as usize + (px + 1) % width as usize].re;
-    let up = ref_fft[((py + height as usize - 1) % height as usize) * width as usize + px].re;
-    let down = ref_fft[((py + 1) % height as usize) * width as usize + px].re;
-    let sub_x = parabolic_offset(left, center, right);
-    let sub_y = parabolic_offset(up, center, down);
-
-    let dx = wrapped_shift(px, width as usize) + sub_x;
-    let dy = wrapped_shift(py, height as usize) + sub_y;
-    let response = max_value * len as f32 / sum_abs.max(f32::EPSILON);
+    let px = max_index % dft_width;
+    let py = max_index / dft_width;
+    let shifted_x = (px + dft_width / 2) % dft_width;
+    let shifted_y = (py + dft_height / 2) % dft_height;
+    let (sub_x, sub_y, response) =
+        correlation_peak_centroid(&ref_fft, dft_width, dft_height, shifted_x, shifted_y);
+    let dx = (dft_width / 2) as f32 - (shifted_x as f32 + sub_x);
+    let dy = (dft_height / 2) as f32 - (shifted_y as f32 + sub_y);
     Some((dx, dy, response))
 }
 
@@ -369,8 +354,11 @@ pub fn smooth_curve_time_aware(
     if curve.len() != timestamps.len() || curve.len() <= 2 || radius_frames == 0 {
         return curve.to_vec();
     }
-    let t0 = timestamps[0] as f32;
-    let t_axis: Vec<f32> = timestamps.iter().map(|time| *time as f32 - t0).collect();
+    let t0 = timestamps[0];
+    let t_axis: Vec<f32> = timestamps
+        .iter()
+        .map(|time| time.saturating_sub(t0) as f32)
+        .collect();
     let trend = polynomial_fit(&t_axis, curve);
     let detrended: Vec<f32> = curve
         .iter()
@@ -459,7 +447,9 @@ fn estimate_rotation(
 }
 
 fn detect_features(image: &GrayImage) -> Vec<Feature> {
-    const DESCRIPTOR_BORDER: u32 = 22;
+    const DESCRIPTOR_BORDER: u32 = 31;
+    let normalized = normalize_grayscale(image);
+    let image = &normalized;
     let (width, height) = image.dimensions();
     if width < 40 || height < 40 {
         return Vec::new();
@@ -513,6 +503,21 @@ fn detect_features(image: &GrayImage) -> Vec<Feature> {
         }
     }
     features
+}
+
+fn normalize_grayscale(image: &GrayImage) -> GrayImage {
+    let Some((&minimum, &maximum)) = image.as_raw().iter().min().zip(image.as_raw().iter().max())
+    else {
+        return image.clone();
+    };
+    let range = (maximum - minimum) as u16;
+    if range == 0 {
+        return GrayImage::new(image.width(), image.height());
+    }
+    GrayImage::from_fn(image.width(), image.height(), |x, y| {
+        let value = image.get_pixel(x, y).0[0].saturating_sub(minimum) as u16;
+        Luma([((value * 255 + range / 2) / range) as u8])
+    })
 }
 
 fn brief_descriptor(image: &GrayImage, x: u32, y: u32) -> [u64; 4] {
@@ -569,24 +574,27 @@ fn match_features(reference: &[Feature], current: &[Feature]) -> Vec<(Feature, F
     if reference.is_empty() || current.is_empty() {
         return Vec::new();
     }
-    let forward: Vec<(usize, u32, u32)> = reference
+    let forward: Vec<(usize, u32)> = reference
         .iter()
-        .map(|feature| best_two(feature, current))
+        .map(|feature| {
+            let (best, distance, _) = best_two(feature, current);
+            (best, distance)
+        })
         .collect();
     let reverse: Vec<usize> = current
         .iter()
         .map(|feature| best_two(feature, reference).0)
         .collect();
-    forward
+    let mut matches: Vec<(u32, (Feature, Feature))> = forward
         .iter()
         .enumerate()
-        .filter_map(|(index, &(best, distance, second))| {
-            (distance <= 96
-                && distance * 10 < second * 9
-                && reverse.get(best).copied() == Some(index))
-            .then_some((reference[index], current[best]))
+        .filter_map(|(index, &(best, distance))| {
+            (reverse.get(best).copied() == Some(index))
+                .then_some((distance, (reference[index], current[best])))
         })
-        .collect()
+        .collect();
+    matches.sort_by_key(|(distance, _)| *distance);
+    matches.into_iter().map(|(_, pair)| pair).collect()
 }
 
 fn best_two(feature: &Feature, candidates: &[Feature]) -> (usize, u32, u32) {
@@ -612,7 +620,8 @@ fn best_two(feature: &Feature, candidates: &[Feature]) -> (usize, u32, u32) {
 fn ransac_rotation(matches: &[(Feature, Feature)], max_angle: f32) -> Option<f32> {
     let mut best_inliers = Vec::new();
     let mut seed = 0x5eed_1234_u32;
-    for iteration in 0..160 {
+    let mut iteration_limit = 2_000;
+    for iteration in 0..2_000 {
         let first = iteration % matches.len();
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let mut second = seed as usize % matches.len();
@@ -628,7 +637,20 @@ fn ransac_rotation(matches: &[(Feature, Feature)], max_angle: f32) -> Option<f32
             .filter_map(|(index, pair)| (reprojection_error(model, pair) <= 3.0).then_some(index))
             .collect();
         if inliers.len() > best_inliers.len() {
+            let inlier_ratio = inliers.len() as f64 / matches.len() as f64;
+            let miss_probability = 1.0 - inlier_ratio * inlier_ratio;
+            let required_iterations = if miss_probability <= f64::EPSILON {
+                iteration + 1
+            } else {
+                ((1.0_f64 - 0.99).ln() / miss_probability.ln())
+                    .ceil()
+                    .max((iteration + 1) as f64) as usize
+            };
+            iteration_limit = iteration_limit.min(required_iterations);
             best_inliers = inliers;
+        }
+        if iteration + 1 >= iteration_limit {
+            break;
         }
     }
     if best_inliers.len() < 4 {
@@ -736,20 +758,52 @@ fn hann(position: u32, length: u32) -> f32 {
     }
 }
 
-fn wrapped_shift(index: usize, length: usize) -> f32 {
-    if index > length / 2 {
-        index as f32 - length as f32
-    } else {
-        index as f32
+fn optimal_dft_size(size: usize) -> usize {
+    let mut candidate = size;
+    loop {
+        let mut remainder = candidate;
+        for factor in [2, 3, 5] {
+            while remainder % factor == 0 {
+                remainder /= factor;
+            }
+        }
+        if remainder == 1 {
+            return candidate;
+        }
+        candidate += 1;
     }
 }
 
-fn parabolic_offset(left: f32, center: f32, right: f32) -> f32 {
-    let denominator = left - 2.0 * center + right;
-    if denominator.abs() < f32::EPSILON {
-        0.0
+fn correlation_peak_centroid(
+    correlation: &[Complex32],
+    width: usize,
+    height: usize,
+    peak_x: usize,
+    peak_y: usize,
+) -> (f32, f32, f32) {
+    let min_x = peak_x.saturating_sub(2);
+    let max_x = (peak_x + 2).min(width - 1);
+    let min_y = peak_y.saturating_sub(2);
+    let max_y = (peak_y + 2).min(height - 1);
+    let (mut total_weight, mut weighted_x, mut weighted_y) = (0.0, 0.0, 0.0);
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let source_x = (x + width.div_ceil(2)) % width;
+            let source_y = (y + height.div_ceil(2)) % height;
+            let weight = correlation[source_y * width + source_x].re;
+            total_weight += weight;
+            weighted_x += x as f32 * weight;
+            weighted_y += y as f32 * weight;
+        }
+    }
+    if total_weight.abs() < f32::EPSILON {
+        (0.0, 0.0, 0.0)
     } else {
-        (0.5 * (left - right) / denominator).clamp(-1.0, 1.0)
+        (
+            weighted_x / total_weight - peak_x as f32,
+            weighted_y / total_weight - peak_y as f32,
+            total_weight,
+        )
     }
 }
 
@@ -897,7 +951,12 @@ fn median(values: &mut [f32]) -> f32 {
         return 0.0;
     }
     values.sort_by(f32::total_cmp);
-    values[values.len() / 2]
+    let middle = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        (values[middle - 1] + values[middle]) * 0.5
+    } else {
+        values[middle]
+    }
 }
 
 #[cfg(test)]
@@ -920,6 +979,25 @@ mod tests {
         })
     }
 
+    fn fractional_shift(image: &GrayImage, dx: f32, dy: f32) -> GrayImage {
+        let (width, height) = image.dimensions();
+        GrayImage::from_fn(width, height, |x, y| {
+            let source_x = (x as f32 - dx).rem_euclid(width as f32);
+            let source_y = (y as f32 - dy).rem_euclid(height as f32);
+            let x0 = source_x.floor() as u32;
+            let y0 = source_y.floor() as u32;
+            let x1 = (x0 + 1) % width;
+            let y1 = (y0 + 1) % height;
+            let fx = source_x - x0 as f32;
+            let fy = source_y - y0 as f32;
+            let top = image.get_pixel(x0, y0).0[0] as f32 * (1.0 - fx)
+                + image.get_pixel(x1, y0).0[0] as f32 * fx;
+            let bottom = image.get_pixel(x0, y1).0[0] as f32 * (1.0 - fx)
+                + image.get_pixel(x1, y1).0[0] as f32 * fx;
+            Luma([(top * (1.0 - fy) + bottom * fy).round() as u8])
+        })
+    }
+
     #[test]
     fn phase_correlation_finds_integer_translation() {
         let reference = pattern(64, 64);
@@ -928,6 +1006,39 @@ mod tests {
         assert!((dx - 5.0).abs() < 0.1, "dx={dx}");
         assert!((dy + 3.0).abs() < 0.1, "dy={dy}");
         assert!(response > 0.1);
+    }
+
+    #[test]
+    fn phase_correlation_handles_odd_sized_inputs_and_dft_padding() {
+        let base = pattern(61, 59);
+        let reference = GrayImage::from_fn(61, 59, |x, y| {
+            if (8..53).contains(&x) && (7..50).contains(&y) {
+                *base.get_pixel(x, y)
+            } else {
+                Luma([0])
+            }
+        });
+        let current = GrayImage::from_fn(61, 59, |x, y| {
+            let source_x = x as i32 - 3;
+            let source_y = y as i32 + 2;
+            if source_x >= 0 && source_y >= 0 && source_x < 61 && source_y < 59 {
+                *reference.get_pixel(source_x as u32, source_y as u32)
+            } else {
+                Luma([0])
+            }
+        });
+        let (dx, dy, _) = phase_correlation(&reference, &current, false).unwrap();
+        assert!((dx - 3.0).abs() < 0.2, "dx={dx}");
+        assert!((dy + 2.0).abs() < 0.2, "dy={dy}");
+    }
+
+    #[test]
+    fn phase_correlation_estimates_subpixel_translation() {
+        let reference = pattern(96, 80);
+        let current = fractional_shift(&reference, 2.35, -1.6);
+        let (dx, dy, _) = phase_correlation(&reference, &current, false).unwrap();
+        assert!((dx - 2.246_867).abs() < 0.02, "dx={dx}");
+        assert!((dy + 1.767_623).abs() < 0.02, "dy={dy}");
     }
 
     #[test]
@@ -965,6 +1076,47 @@ mod tests {
     fn smoothing_preserves_constant_motion() {
         let smoothed = smooth_curve(&[4.0; 20], 4);
         assert!(smoothed.iter().all(|value| (*value - 4.0).abs() < 1e-4));
+    }
+
+    #[test]
+    fn time_aware_smoothing_is_independent_of_epoch_timestamp_offset() {
+        let curve = [0.0, 3.0, -2.0, 8.0, 4.0, 10.0, 5.0];
+        let relative = [0, 30, 60, 90, 150, 180, 240];
+        let epoch: Vec<i64> = relative.iter().map(|time| time + 1_700_000_000).collect();
+        let expected = smooth_curve_time_aware(&curve, &relative, 4);
+        let actual = smooth_curve_time_aware(&curve, &epoch, 4);
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-4, "{actual} != {expected}");
+        }
+    }
+
+    #[test]
+    fn median_matches_numpy_for_even_sized_windows() {
+        assert_eq!(median(&mut [4.0, 1.0, 3.0, 2.0]), 2.5);
+    }
+
+    #[test]
+    fn ransac_rotation_recovers_a_similarity_transform() {
+        let angle = 0.05_f32;
+        let cosine = angle.cos();
+        let sine = angle.sin();
+        let matches: Vec<_> = (0..8)
+            .map(|index| {
+                let source = Feature {
+                    x: (index % 4) as f32 * 25.0,
+                    y: (index / 4) as f32 * 30.0,
+                    ..Feature::default()
+                };
+                let current = Feature {
+                    x: cosine * source.x - sine * source.y + 4.0,
+                    y: sine * source.x + cosine * source.y - 3.0,
+                    ..Feature::default()
+                };
+                (source, current)
+            })
+            .collect();
+        let estimated = ransac_rotation(&matches, 1.0).unwrap();
+        assert!((estimated - angle).abs() < 1e-4);
     }
 
     #[test]

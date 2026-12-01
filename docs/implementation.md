@@ -23,13 +23,15 @@ The default JPEG is written beside the source directory as `<folder name>.jpg`, 
 
 The desktop profile at `~/.rawsuite-starstacker/profile.json` stores window geometry, section expansion, the last selected folder and image, output path, and processing settings.
 
-The desktop app starts on Preview. Folder discovery runs asynchronously and reports scan progress while image previews and thumbnails load. Brightness and Motion tabs are shown only when their corresponding processing options are enabled, and the app switches to an enabled analysis tab when that stage starts. The app appends diagnostic messages to `debug.log` in the user settings directory.
+The desktop app starts on Preview. Folder discovery runs asynchronously and reports scan progress while image previews and thumbnails load. Brightness and Motion tabs are shown only when their corresponding processing options are enabled, and the app switches to an enabled analysis tab when that stage starts. Motion estimates update the Motion graph during analysis. When stacking starts, the app switches to Output and displays the progressive stack preview. The current stage's ETA is displayed beside the progress bar. The app appends diagnostic messages to `debug.log` in the user settings directory.
+
+The GUI's frame limit is opt-in; when unchecked, every discovered frame is processed. Performance settings can disable progressive stack previews. Reset settings restores processing defaults while preserving the input/output paths, selected image, and window layout. Ctrl+Z (or Undo) reverts the latest settings change; up to 100 changes are shown in session-only Settings history.
 
 ### Input and brightness filtering
 
 The stacker reads supported image files directly within the selected folder and sorts their paths before processing. Raster inputs include JPEG, PNG, and TIFF; RAW extensions are supplied by Rawler.
 
-Brightness filtering is disabled by default. When enabled, each frame's mean brightness is measured from a small thumbnail or preview. `auto` computes a threshold from non-zero measurements:
+The GUI's Brightness boost control updates the selected-image preview immediately and uses the same multiplier when stacking. Brightness filtering is disabled by default. When enabled, each frame's mean brightness is measured from a small thumbnail or preview. `auto` computes a threshold from non-zero measurements:
 
 ```text
 threshold = mean + 0.5 * standard_deviation
@@ -42,11 +44,11 @@ Frames above the threshold are excluded. A numeric threshold can be supplied fro
 Motion analysis runs only when ground or star stabilization is selected; both are disabled by default. Frames are reduced to the configured analysis width before grayscale conversion.
 
 - **Ground stabilization** estimates translation with phase correlation on the lower 40 percent of adjacent frames.
-- **Rotation** is estimated from FAST keypoints and BRIEF-style descriptors, with RANSAC filtering. The candidate correction is validated against sampled frames; the stacker falls back to translation-only correction if rotation does not improve alignment.
+- **Rotation** is estimated from contrast-normalized FAST keypoints and BRIEF-style descriptors, with mutual Hamming matches and RANSAC filtering. The candidate correction is validated against sampled frames; the stacker falls back to translation-only correction if rotation does not improve alignment.
 - **Ground shear** optionally estimates a small horizontal shear from the translation difference between the left and right halves of the ground region.
 - **Star stabilization** finds the brightest point in the first frame and tracks it across the sequence with local phase correlation.
 
-Relative motion is cleaned and accumulated before smoothing. Translation and shear curves use detrending and Gaussian smoothing; translation can use EXIF capture times when available. Rotation uses a time-based polynomial guide. The difference between the measured and smoothed paths becomes each frame's affine correction. Motion diagnostics are reported in the GUI and written to `jitter_data.json` in the user settings directory.
+Relative motion is cleaned and accumulated before smoothing. Translation and shear curves use detrending and Gaussian smoothing; translation can use EXIF capture times when available. Rotation uses a time-based polynomial guide. The GUI's Stabilization section lets the user choose automatic smoothing or a custom frame radius; zero disables smoothing. Timestamp offsets are subtracted as integers before conversion to floating point so epoch-sized EXIF values retain their per-frame intervals. The difference between the measured and smoothed paths becomes each frame's affine correction. Motion diagnostics are reported in the GUI and written to `jitter_data.json` in the user settings directory.
 
 ### Decode, transform, and stack
 

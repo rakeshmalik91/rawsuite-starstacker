@@ -18,8 +18,8 @@ use image::RgbImage;
 
 use crate::{
     BrightnessAnalytics, BrightnessLimit, MotionAnalytics, ProgressEvent, StackEvent, StackOptions,
-    StackResult, VideoMode, default_output_path, default_output_path_with_limit,
-    image_io::{decode_thumbnail, is_supported_image},
+    StackResult, VideoMode, default_output_path_with_limit,
+    image_io::{apply_brightness_boost, decode_thumbnail, is_supported_image},
     profile::{UserProfile, load_user_profile, open_user_debug_log, save_user_profile},
     resolve_output_path_variables,
     stacker::run_stack,
@@ -34,6 +34,76 @@ enum AppTab {
     Logs,
 }
 
+const SETTINGS_HISTORY_LIMIT: usize = 100;
+const SETTINGS_HISTORY_IDLE: Duration = Duration::from_millis(350);
+
+#[derive(Clone, PartialEq)]
+struct ProcessingSettings {
+    limit: String,
+    frame_limit_enabled: bool,
+    overwrite: bool,
+    skip: bool,
+    save_steps: bool,
+    save_jpg: bool,
+    ground_stabilize: bool,
+    ground_shear: bool,
+    star_stabilize: bool,
+    max_rotation: f32,
+    motion_width: u32,
+    smooth_radius: String,
+    brightness_boost: f32,
+    brightness_mode: usize,
+    brightness_threshold: f32,
+    threads: usize,
+    memory_limit_mb: usize,
+    disable_live_preview: bool,
+    video_enabled: bool,
+    video_mode: usize,
+    video_fps: u32,
+    video_width: usize,
+}
+
+struct SettingsHistoryItem {
+    before: ProcessingSettings,
+    summary: String,
+    time: String,
+}
+
+struct PendingSettingsHistory {
+    before: ProcessingSettings,
+    summary: String,
+    changed_at: Instant,
+}
+
+impl ProcessingSettings {
+    fn from_profile(profile: &UserProfile) -> Self {
+        Self {
+            limit: profile.limit.clone(),
+            frame_limit_enabled: profile.frame_limit_enabled,
+            overwrite: profile.overwrite,
+            skip: profile.skip,
+            save_steps: profile.save_steps,
+            save_jpg: profile.save_jpg,
+            ground_stabilize: profile.ground_stabilize,
+            ground_shear: profile.ground_shear,
+            star_stabilize: profile.star_stabilize,
+            max_rotation: profile.max_rotation,
+            motion_width: profile.motion_width,
+            smooth_radius: profile.smooth_radius.clone(),
+            brightness_boost: profile.brightness_boost,
+            brightness_mode: profile.brightness_mode,
+            brightness_threshold: profile.brightness_threshold,
+            threads: profile.threads,
+            memory_limit_mb: profile.memory_limit_mb,
+            disable_live_preview: profile.disable_live_preview,
+            video_enabled: profile.video_enabled,
+            video_mode: profile.video_mode,
+            video_fps: profile.video_fps,
+            video_width: profile.video_width,
+        }
+    }
+}
+
 impl AppTab {
     fn profile_index(self) -> usize {
         match self {
@@ -43,6 +113,19 @@ impl AppTab {
             Self::Output => 3,
             Self::Logs => 4,
         }
+    }
+}
+
+fn tab_for_stage_start(
+    stage: crate::Stage,
+    brightness_enabled: bool,
+    stabilization_enabled: bool,
+) -> Option<AppTab> {
+    match stage {
+        crate::Stage::Brightness if brightness_enabled => Some(AppTab::Brightness),
+        crate::Stage::Motion if stabilization_enabled => Some(AppTab::Motion),
+        crate::Stage::Stacking => Some(AppTab::Output),
+        _ => None,
     }
 }
 
@@ -72,10 +155,12 @@ pub struct StarTrailApp {
     thumbnail_sender: Sender<(u64, PathBuf)>,
     thumbnail_generation: Arc<AtomicU64>,
     input_preview: Option<TextureHandle>,
+    input_preview_source: Option<RgbImage>,
     stack_preview: Option<TextureHandle>,
     active_tab: AppTab,
     section_open_states: BTreeMap<String, bool>,
     limit: String,
+    frame_limit_enabled: bool,
     overwrite: bool,
     skip: bool,
     save_steps: bool,
@@ -91,6 +176,7 @@ pub struct StarTrailApp {
     brightness_threshold: f32,
     threads: usize,
     memory_limit_mb: usize,
+    disable_live_preview: bool,
     video_enabled: bool,
     video_mode: usize,
     video_fps: u32,
@@ -116,6 +202,9 @@ pub struct StarTrailApp {
     debug_log: Option<std::io::BufWriter<std::fs::File>>,
     profile_dirty: bool,
     last_profile_save: Instant,
+    settings_history: Vec<SettingsHistoryItem>,
+    pending_settings_history: Option<PendingSettingsHistory>,
+    observed_settings: Option<ProcessingSettings>,
 }
 
 impl StarTrailApp {
@@ -193,10 +282,12 @@ impl StarTrailApp {
             thumbnail_sender,
             thumbnail_generation,
             input_preview: None,
+            input_preview_source: None,
             stack_preview: None,
             active_tab: AppTab::Preview,
             section_open_states: profile.section_open_states.clone(),
             limit: profile.limit.clone(),
+            frame_limit_enabled: profile.frame_limit_enabled,
             overwrite: profile.overwrite,
             skip: profile.skip,
             save_steps: profile.save_steps,
@@ -212,6 +303,7 @@ impl StarTrailApp {
             brightness_threshold: profile.brightness_threshold,
             threads: profile.threads.max(1),
             memory_limit_mb: profile.memory_limit_mb.max(1),
+            disable_live_preview: profile.disable_live_preview,
             video_enabled: profile.video_enabled,
             video_mode: profile.video_mode,
             video_fps: profile.video_fps.max(1),
@@ -237,7 +329,11 @@ impl StarTrailApp {
             debug_log,
             profile_dirty: false,
             last_profile_save: Instant::now(),
+            settings_history: Vec::new(),
+            pending_settings_history: None,
+            observed_settings: None,
         };
+        app.observed_settings = Some(app.processing_settings());
         if let Some(folder) = startup_folder {
             if folder.is_dir() {
                 app.load_directory(&folder);
@@ -371,6 +467,7 @@ impl StarTrailApp {
         self.files.clear();
         self.selected_file = None;
         self.input_preview = None;
+        self.input_preview_source = None;
         self.stack_preview = None;
         self.result = None;
         self.brightness = None;
@@ -398,10 +495,12 @@ impl StarTrailApp {
     fn update_default_output(&mut self) {
         let source = PathBuf::from(&self.source_path);
         if source.is_dir() {
-            let output = match self.limit.trim().parse::<usize>() {
-                Ok(limit) => default_output_path_with_limit(&source, limit),
-                Err(_) => default_output_path(&source),
+            let limit = if self.frame_limit_enabled {
+                self.limit.trim().parse::<usize>().unwrap_or(0)
+            } else {
+                0
             };
+            let output = default_output_path_with_limit(&source, limit);
             self.output_path = output.display().to_string();
         }
     }
@@ -450,6 +549,7 @@ impl StarTrailApp {
         profile.output_path = self.output_path.clone();
         profile.output_touched = self.output_touched;
         profile.limit = self.limit.clone();
+        profile.frame_limit_enabled = self.frame_limit_enabled;
         profile.overwrite = self.overwrite;
         profile.skip = self.skip;
         profile.save_steps = self.save_steps;
@@ -465,6 +565,7 @@ impl StarTrailApp {
         profile.brightness_threshold = self.brightness_threshold;
         profile.threads = self.threads;
         profile.memory_limit_mb = self.memory_limit_mb;
+        profile.disable_live_preview = self.disable_live_preview;
         profile.video_enabled = self.video_enabled;
         profile.video_mode = self.video_mode;
         profile.video_fps = self.video_fps;
@@ -472,6 +573,149 @@ impl StarTrailApp {
         profile.active_tab = self.active_tab.profile_index();
         profile.section_open_states = self.section_open_states.clone();
         profile
+    }
+
+    fn processing_settings(&self) -> ProcessingSettings {
+        ProcessingSettings {
+            limit: self.limit.clone(),
+            frame_limit_enabled: self.frame_limit_enabled,
+            overwrite: self.overwrite,
+            skip: self.skip,
+            save_steps: self.save_steps,
+            save_jpg: self.save_jpg,
+            ground_stabilize: self.ground_stabilize,
+            ground_shear: self.ground_shear,
+            star_stabilize: self.star_stabilize,
+            max_rotation: self.max_rotation,
+            motion_width: self.motion_width,
+            smooth_radius: self.smooth_radius.clone(),
+            brightness_boost: self.brightness_boost,
+            brightness_mode: self.brightness_mode,
+            brightness_threshold: self.brightness_threshold,
+            threads: self.threads,
+            memory_limit_mb: self.memory_limit_mb,
+            disable_live_preview: self.disable_live_preview,
+            video_enabled: self.video_enabled,
+            video_mode: self.video_mode,
+            video_fps: self.video_fps,
+            video_width: self.video_width,
+        }
+    }
+
+    fn restore_processing_settings(
+        &mut self,
+        settings: ProcessingSettings,
+        context: &egui::Context,
+        update_output: bool,
+    ) {
+        self.limit = settings.limit;
+        self.frame_limit_enabled = settings.frame_limit_enabled;
+        self.overwrite = settings.overwrite;
+        self.skip = settings.skip;
+        self.save_steps = settings.save_steps;
+        self.save_jpg = settings.save_jpg;
+        self.ground_stabilize = settings.ground_stabilize;
+        self.ground_shear = settings.ground_shear;
+        self.star_stabilize = settings.star_stabilize;
+        self.max_rotation = settings.max_rotation;
+        self.motion_width = settings.motion_width;
+        self.smooth_radius = settings.smooth_radius;
+        self.brightness_boost = settings.brightness_boost;
+        self.brightness_mode = settings.brightness_mode;
+        self.brightness_threshold = settings.brightness_threshold;
+        self.threads = settings.threads;
+        self.memory_limit_mb = settings.memory_limit_mb;
+        self.disable_live_preview = settings.disable_live_preview;
+        self.video_enabled = settings.video_enabled;
+        self.video_mode = settings.video_mode;
+        self.video_fps = settings.video_fps;
+        self.video_width = settings.video_width;
+        if update_output && !self.output_touched {
+            self.update_default_output();
+        }
+        self.refresh_input_preview(context);
+    }
+
+    fn reset_settings(&mut self, context: &egui::Context) {
+        self.restore_processing_settings(
+            ProcessingSettings::from_profile(&UserProfile::default()),
+            context,
+            false,
+        );
+        self.set_status(
+            "Settings reset; input/output paths, selected image, and window layout were preserved."
+                .into(),
+            false,
+        );
+    }
+
+    fn can_undo_settings(&self) -> bool {
+        self.pending_settings_history.is_some() || !self.settings_history.is_empty()
+    }
+
+    fn undo_setting_change(&mut self, context: &egui::Context) {
+        let previous = self
+            .pending_settings_history
+            .take()
+            .map(|pending| (pending.before, pending.summary))
+            .or_else(|| {
+                self.settings_history
+                    .pop()
+                    .map(|item| (item.before, item.summary))
+            });
+        if let Some((settings, summary)) = previous {
+            self.restore_processing_settings(settings, context, true);
+            self.observed_settings = Some(self.processing_settings());
+            self.set_status(format!("Undid: {summary}"), false);
+        } else {
+            self.set_status("There are no setting changes to undo.".into(), false);
+        }
+    }
+
+    fn update_settings_history(&mut self, context: &egui::Context) {
+        let current = self.processing_settings();
+        if let Some(previous) = &self.observed_settings {
+            if previous != &current {
+                let before = self
+                    .pending_settings_history
+                    .as_ref()
+                    .map(|pending| pending.before.clone())
+                    .unwrap_or_else(|| previous.clone());
+                if before == current {
+                    self.pending_settings_history = None;
+                } else {
+                    self.pending_settings_history = Some(PendingSettingsHistory {
+                        summary: settings_change_summary(&before, &current),
+                        before,
+                        changed_at: Instant::now(),
+                    });
+                }
+            }
+        }
+        self.observed_settings = Some(current);
+
+        if let Some(pending) = &self.pending_settings_history {
+            let remaining = SETTINGS_HISTORY_IDLE.saturating_sub(pending.changed_at.elapsed());
+            if !remaining.is_zero() {
+                context.request_repaint_after(remaining);
+            }
+        }
+        if self
+            .pending_settings_history
+            .as_ref()
+            .is_some_and(|pending| pending.changed_at.elapsed() >= SETTINGS_HISTORY_IDLE)
+        {
+            if let Some(pending) = self.pending_settings_history.take() {
+                if self.settings_history.len() == SETTINGS_HISTORY_LIMIT {
+                    self.settings_history.remove(0);
+                }
+                self.settings_history.push(SettingsHistoryItem {
+                    before: pending.before,
+                    summary: pending.summary,
+                    time: chrono::Local::now().format("%H:%M:%S").to_string(),
+                });
+            }
+        }
     }
 
     fn sync_user_profile(&mut self, context: &egui::Context, force_save: bool) {
@@ -493,12 +737,22 @@ impl StarTrailApp {
         }
     }
 
-    fn request_preview(&self, path: PathBuf) {
+    fn request_preview(&mut self, path: PathBuf) {
+        self.input_preview = None;
+        self.input_preview_source = None;
         let sender = self.sender.clone();
         thread::spawn(move || {
             let image = decode_thumbnail(&path, 1600).map_err(|error| format!("{error:#}"));
             let _ = sender.send(UiMessage::InputPreview(path, image));
         });
+    }
+
+    fn refresh_input_preview(&mut self, context: &egui::Context) {
+        if let Some(source) = &self.input_preview_source {
+            let mut image = source.clone();
+            apply_brightness_boost(&mut image, self.brightness_boost);
+            self.input_preview = Some(upload_texture(context, "input-preview", &image));
+        }
     }
 
     fn request_thumbnail(&mut self, path: &Path) {
@@ -557,10 +811,10 @@ impl StarTrailApp {
             self.set_status("Choose an output image file path.".into(), true);
             return;
         }
-        let limit = match self.limit.trim().parse::<usize>() {
+        let limit = match parse_frame_limit(self.frame_limit_enabled, &self.limit) {
             Ok(limit) => limit,
-            Err(_) => {
-                self.set_status("Frame limit must be a non-negative integer.".into(), true);
+            Err(error) => {
+                self.set_status(error.into(), true);
                 return;
             }
         };
@@ -591,6 +845,7 @@ impl StarTrailApp {
             input_dir,
             output_path,
             limit,
+            live_preview: !self.disable_live_preview,
             overwrite: self.overwrite,
             skip: self.skip,
             save_jpg: self.save_jpg,
@@ -659,8 +914,8 @@ impl StarTrailApp {
                     if self.selected_file.as_ref() == Some(&path) {
                         match image {
                             Ok(image) => {
-                                self.input_preview =
-                                    Some(upload_texture(context, "input-preview", &image))
+                                self.input_preview_source = Some(image);
+                                self.refresh_input_preview(context);
                             }
                             Err(error) => {
                                 self.set_status(format!("Preview failed: {error}"), true);
@@ -767,16 +1022,12 @@ impl StarTrailApp {
                         self.progress_stage_started_at = Some(Instant::now());
                         self.progress_stage_start_current = progress.current;
                         self.progress_eta = None;
-                        match progress.stage {
-                            crate::Stage::Brightness if self.brightness_mode != 1 => {
-                                self.active_tab = AppTab::Brightness
-                            }
-                            crate::Stage::Motion
-                                if self.ground_stabilize || self.star_stabilize =>
-                            {
-                                self.active_tab = AppTab::Motion
-                            }
-                            _ => {}
+                        if let Some(tab) = tab_for_stage_start(
+                            progress.stage,
+                            self.brightness_mode != 1,
+                            self.ground_stabilize || self.star_stabilize,
+                        ) {
+                            self.active_tab = tab;
                         }
                     } else if let Some(started_at) = self.progress_stage_started_at {
                         self.progress_eta = estimate_stage_remaining(
@@ -882,18 +1133,23 @@ impl StarTrailApp {
                     ui.label(format!("{} images", self.files.len()));
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Frame limit");
-                    let limit_changed = ui
-                        .add(
+                    let enabled_changed =
+                        ui.checkbox(&mut self.frame_limit_enabled, "Limit frames")
+                            .changed();
+                    let limit_changed = if self.frame_limit_enabled {
+                        ui.add(
                             egui::TextEdit::singleline(&mut self.limit)
-                                .hint_text("0 = all")
-                                .desired_width(80.0),
+                                .hint_text("Frame count")
+                                .desired_width(85.0),
                         )
-                        .changed();
-                    if limit_changed && !self.output_touched {
+                        .changed()
+                    } else {
+                        ui.label("All frames");
+                        false
+                    };
+                    if (enabled_changed || limit_changed) && !self.output_touched {
                         self.update_default_output();
                     }
-                    ui.label("0 processes all");
                 });
                 ui.add_space(10.0);
 
@@ -905,6 +1161,24 @@ impl StarTrailApp {
                     .max_height(settings_scroll_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("Reset settings").clicked() {
+                                self.reset_settings(&context);
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.can_undo_settings(),
+                                    egui::Button::new("Undo (Ctrl+Z)"),
+                                )
+                                .clicked()
+                            {
+                                self.undo_setting_change(&context);
+                            }
+                        });
+                        ui.label(
+                            "Reset keeps paths, the selected image, and window layout.",
+                        );
+
                         let output_open = self.section_is_open("output");
                         let output_header = egui::CollapsingHeader::new("Output")
                             .id_salt(("starstacker-section", "output"))
@@ -964,16 +1238,48 @@ impl StarTrailApp {
                                     egui::Slider::new(&mut self.motion_width, 256..=3000)
                                         .text("Motion width"),
                                 );
-                                ui.horizontal(|ui| {
-                                    ui.label("Smoothing radius");
-                                    let response = ui.add(
-                                        egui::TextEdit::singleline(&mut self.smooth_radius)
-                                            .desired_width(80.0),
-                                    );
-                                    if response.changed() {
-                                        self.update_default_output();
+                                let mut automatic_smoothing =
+                                    self.smooth_radius.trim().eq_ignore_ascii_case("auto")
+                                        || self.smooth_radius.trim().is_empty();
+                                if ui
+                                    .checkbox(
+                                        &mut automatic_smoothing,
+                                        "Automatic stabilization smoothness",
+                                    )
+                                    .changed()
+                                {
+                                    self.smooth_radius = if automatic_smoothing {
+                                        "Auto".into()
+                                    } else {
+                                        "20".into()
+                                    };
+                                }
+                                if automatic_smoothing {
+                                    ui.label(format!(
+                                        "Automatic radius: {} frames",
+                                        self.files.len().max(20)
+                                    ));
+                                } else {
+                                    let parsed_radius = self.smooth_radius.trim().parse::<usize>();
+                                    let mut radius = parsed_radius.as_ref().copied().unwrap_or(20);
+                                    if parsed_radius.is_err() {
+                                        self.smooth_radius = radius.to_string();
                                     }
-                                });
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut radius)
+                                                .range(0..=usize::MAX)
+                                                .prefix("Radius: ")
+                                                .suffix(" frames"),
+                                        )
+                                        .changed()
+                                    {
+                                        self.smooth_radius = radius.to_string();
+                                    }
+                                }
+                                ui.label(
+                                    "Higher radii smooth across more frames; 0 disables smoothing.",
+                                );
                             });
                         self.sync_section_open_state(
                             &context,
@@ -988,10 +1294,19 @@ impl StarTrailApp {
                                 .id_salt(("starstacker-section", "brightness"))
                                 .default_open(brightness_open)
                                 .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Slider::new(&mut self.brightness_boost, 0.5..=3.0)
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut self.brightness_boost,
+                                                0.5..=3.0,
+                                            )
                                             .text("Brightness boost"),
-                                    );
+                                        )
+                                        .changed()
+                                    {
+                                        self.refresh_input_preview(&context);
+                                    }
+                                    ui.label("The selected image preview updates with this boost.");
                                     egui::ComboBox::from_id_salt("brightness-mode")
                                         .selected_text(match self.brightness_mode {
                                             0 => "Automatic cutoff",
@@ -1103,12 +1418,54 @@ impl StarTrailApp {
                                         .text("Estimated memory limit")
                                         .suffix(" MiB"),
                                 );
+                                ui.checkbox(
+                                    &mut self.disable_live_preview,
+                                    "Disable live previews",
+                                )
+                                .on_hover_text(
+                                    "Skip live stack preview updates to reduce processing overhead.",
+                                );
                             });
                         self.sync_section_open_state(
                             &context,
                             performance_header.header_response.id,
                             "performance",
                             performance_open,
+                        );
+
+                        let history_open = self.section_is_open("history");
+                        let history_header = egui::CollapsingHeader::new(format!(
+                            "Settings history ({}/{})",
+                            self.settings_history.len()
+                                + usize::from(self.pending_settings_history.is_some()),
+                            SETTINGS_HISTORY_LIMIT
+                        ))
+                        .id_salt(("starstacker-section", "history"))
+                        .default_open(history_open)
+                        .show(ui, |ui| {
+                            if let Some(pending) = &self.pending_settings_history {
+                                ui.label(
+                                    RichText::new(format!("Pending · {}", pending.summary))
+                                        .weak(),
+                                );
+                            }
+                            if self.settings_history.is_empty()
+                                && self.pending_settings_history.is_none()
+                            {
+                                ui.label("Setting changes will appear here.");
+                            }
+                            for item in self.settings_history.iter().rev() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(&item.time).weak().monospace());
+                                    ui.label(&item.summary);
+                                });
+                            }
+                        });
+                        self.sync_section_open_state(
+                            &context,
+                            history_header.header_response.id,
+                            "history",
+                            history_open,
                         );
                     });
 
@@ -1142,11 +1499,20 @@ impl StarTrailApp {
                         } else {
                             0.0
                         };
-                        ui.add(egui::ProgressBar::new(fraction.clamp(0.0, 1.0)).show_percentage());
+                        ui.horizontal(|ui| {
+                            let bar_width = (ui.available_width() - 78.0).max(80.0);
+                            ui.add(
+                                egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
+                                    .desired_width(bar_width)
+                                    .show_percentage(),
+                            );
+                            let eta = self
+                                .progress_eta
+                                .map(format_eta)
+                                .unwrap_or_else(|| "--:--".into());
+                            ui.label(format!("ETA {eta}"));
+                        });
                         ui.label(format!("{:?}: {}", progress.stage, progress.message));
-                        if let Some(eta) = self.progress_eta {
-                            ui.label(format!("ETA for this stage: {}", format_eta(eta)));
-                        }
                     }
                 }
             });
@@ -1212,7 +1578,7 @@ impl StarTrailApp {
             }
         });
         ui.separator();
-        let preview = self.stack_preview.as_ref().or(self.input_preview.as_ref());
+        let preview = self.input_preview.as_ref();
         let available = ui.available_size();
         let preview_height = (available.y - 196.0).max(80.0);
         ui.allocate_ui_with_layout(
@@ -1344,33 +1710,70 @@ impl StarTrailApp {
     fn draw_motion(&self, ui: &mut egui::Ui) {
         ui.heading("Motion and stabilization");
         if let Some(analytics) = &self.motion {
-            ui.label(if analytics.use_rotation {
-                "Rotation validation selected translation + rotation."
+            let in_progress = self.running
+                && self.progress.as_ref().is_some_and(|progress| {
+                    progress.stage == crate::Stage::Motion && progress.current < progress.total
+                });
+            if in_progress {
+                ui.label("Live motion estimates · samples update as frames are analyzed.");
+                draw_two_series(
+                    ui,
+                    "Estimated cumulative motion (pixels)",
+                    &analytics.raw_x,
+                    &analytics.raw_y,
+                );
+                if !analytics.raw_rotation.is_empty() {
+                    draw_chart(
+                        ui,
+                        &analytics.raw_rotation,
+                        0.0,
+                        Color32::from_rgb(6, 182, 212),
+                        None,
+                        &[],
+                        max_abs(&analytics.raw_rotation).max(0.01),
+                    );
+                }
+                ui.label(format!(
+                    "Captured {} of {} motion samples.",
+                    analytics.raw_x.len(),
+                    self.progress.as_ref().map_or(0, |progress| progress.total)
+                ));
             } else {
-                "Translation-only stabilization selected."
-            });
-            let x_jitter = residuals(&analytics.raw_x, &analytics.smooth_x);
-            let y_jitter = residuals(&analytics.raw_y, &analytics.smooth_y);
-            draw_two_series(ui, "Residual translation (pixels)", &x_jitter, &y_jitter);
-            let rotation = residuals(&analytics.raw_rotation, &analytics.smooth_rotation);
-            draw_chart(
-                ui,
-                &rotation,
-                0.0,
-                Color32::from_rgb(6, 182, 212),
-                None,
-                &[],
-                max_abs(&rotation).max(0.01),
-            );
-            ui.label(format!(
-                "Captured {} motion samples.",
-                analytics.raw_x.len()
-            ));
+                ui.label(if analytics.use_rotation {
+                    "Rotation validation selected translation + rotation."
+                } else {
+                    "Translation-only stabilization selected."
+                });
+                let x_jitter = residuals(&analytics.raw_x, &analytics.smooth_x);
+                let y_jitter = residuals(&analytics.raw_y, &analytics.smooth_y);
+                draw_two_series(ui, "Residual translation (pixels)", &x_jitter, &y_jitter);
+                let rotation = residuals(&analytics.raw_rotation, &analytics.smooth_rotation);
+                draw_chart(
+                    ui,
+                    &rotation,
+                    0.0,
+                    Color32::from_rgb(6, 182, 212),
+                    None,
+                    &[],
+                    max_abs(&rotation).max(0.01),
+                );
+                ui.label(format!(
+                    "Captured {} motion samples.",
+                    analytics.raw_x.len()
+                ));
+            }
         } else {
-            empty_panel(
-                ui,
-                "Motion curves will appear when stabilization analysis completes.",
-            );
+            let message = if self.running
+                && self
+                    .progress
+                    .as_ref()
+                    .is_some_and(|progress| progress.stage == crate::Stage::Motion)
+            {
+                "Motion curves will appear as frames are analyzed."
+            } else {
+                "Motion curves will appear when stabilization analysis starts."
+            };
+            empty_panel(ui, message);
         }
     }
 
@@ -1422,6 +1825,21 @@ impl StarTrailApp {
             ui.centered_and_justified(|ui| {
                 ui.add(egui::Image::new((texture.id(), size)).fit_to_exact_size(size));
             });
+        } else if self.disable_live_preview {
+            empty_panel(
+                ui,
+                "Live stack previews are disabled in Performance settings.",
+            );
+        } else if self.running
+            && self
+                .progress
+                .as_ref()
+                .is_some_and(|progress| progress.stage == crate::Stage::Stacking)
+        {
+            ui.vertical_centered(|ui| {
+                ui.spinner();
+                ui.label("Building live stack preview…");
+            });
         } else {
             empty_panel(
                 ui,
@@ -1472,6 +1890,9 @@ impl eframe::App for StarTrailApp {
             self.sync_user_profile(&context, closing);
             return;
         }
+        if context.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Z)) {
+            self.undo_setting_change(&context);
+        }
         egui::Panel::top("app-header").show(root_ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading(RichText::new("RawSuite - StarStacker").strong());
@@ -1501,6 +1922,7 @@ impl eframe::App for StarTrailApp {
             });
         });
         self.draw_main(root_ui);
+        self.update_settings_history(&context);
         if self.show_about {
             let mut open = self.show_about;
             let about_size = egui::vec2(380.0, 230.0);
@@ -1827,6 +2249,92 @@ fn shorten(value: &str, max_chars: usize) -> String {
     }
 }
 
+fn parse_frame_limit(enabled: bool, value: &str) -> Result<usize, &'static str> {
+    if !enabled {
+        return Ok(0);
+    }
+    let limit = value
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| "Frame limit must be a positive integer when enabled.")?;
+    if limit == 0 {
+        return Err("Frame limit must be greater than zero when enabled.");
+    }
+    Ok(limit)
+}
+
+fn settings_change_summary(before: &ProcessingSettings, after: &ProcessingSettings) -> String {
+    let mut changed = Vec::new();
+    if before.limit != after.limit || before.frame_limit_enabled != after.frame_limit_enabled {
+        changed.push("Frame limit");
+    }
+    if before.overwrite != after.overwrite {
+        changed.push("Overwrite");
+    }
+    if before.skip != after.skip {
+        changed.push("Skip existing output");
+    }
+    if before.save_steps != after.save_steps {
+        changed.push("Save stack steps");
+    }
+    if before.save_jpg != after.save_jpg {
+        changed.push("Export frames");
+    }
+    if before.ground_stabilize != after.ground_stabilize {
+        changed.push("Ground stabilization");
+    }
+    if before.ground_shear != after.ground_shear {
+        changed.push("Ground shear");
+    }
+    if before.star_stabilize != after.star_stabilize {
+        changed.push("Star stabilization");
+    }
+    if before.max_rotation != after.max_rotation {
+        changed.push("Maximum rotation");
+    }
+    if before.motion_width != after.motion_width {
+        changed.push("Motion width");
+    }
+    if before.smooth_radius != after.smooth_radius {
+        changed.push("Stabilization smoothness");
+    }
+    if before.brightness_boost != after.brightness_boost {
+        changed.push("Brightness boost");
+    }
+    if before.brightness_mode != after.brightness_mode {
+        changed.push("Brightness filter mode");
+    }
+    if before.brightness_threshold != after.brightness_threshold {
+        changed.push("Brightness threshold");
+    }
+    if before.threads != after.threads {
+        changed.push("Worker threads");
+    }
+    if before.memory_limit_mb != after.memory_limit_mb {
+        changed.push("Memory limit");
+    }
+    if before.disable_live_preview != after.disable_live_preview {
+        changed.push("Live preview");
+    }
+    if before.video_enabled != after.video_enabled {
+        changed.push("Video export");
+    }
+    if before.video_mode != after.video_mode {
+        changed.push("Video mode");
+    }
+    if before.video_fps != after.video_fps {
+        changed.push("Video frame rate");
+    }
+    if before.video_width != after.video_width {
+        changed.push("Video width");
+    }
+    if changed.is_empty() {
+        "Settings changed".into()
+    } else {
+        changed.join(", ")
+    }
+}
+
 fn estimate_stage_remaining(
     elapsed: Duration,
     completed_since_start: usize,
@@ -1858,6 +2366,36 @@ fn format_eta(eta: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_limit_is_optional_and_validated_when_enabled() {
+        assert_eq!(parse_frame_limit(false, "not a number"), Ok(0));
+        assert_eq!(parse_frame_limit(true, "12"), Ok(12));
+        assert!(parse_frame_limit(true, "0").is_err());
+        assert!(parse_frame_limit(true, "invalid").is_err());
+    }
+
+    #[test]
+    fn settings_history_summary_names_changed_controls() {
+        let before = ProcessingSettings::from_profile(&UserProfile::default());
+        let mut after = before.clone();
+        after.frame_limit_enabled = true;
+        after.limit = "12".into();
+        after.disable_live_preview = true;
+
+        assert_eq!(
+            settings_change_summary(&before, &after),
+            "Frame limit, Live preview"
+        );
+    }
+
+    #[test]
+    fn stacking_stage_selects_the_output_tab() {
+        assert!(matches!(
+            tab_for_stage_start(crate::Stage::Stacking, false, false),
+            Some(AppTab::Output)
+        ));
+    }
 
     #[test]
     fn directory_scan_filters_supported_files_and_reports_progress() {

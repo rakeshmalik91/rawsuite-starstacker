@@ -45,6 +45,12 @@ The desktop app saves its window layout, expanded sections, last selected folder
 
 The app starts on the Preview tab and shows progress while folders are scanned and previews are loaded. Brightness and Motion tabs appear only when their corresponding processing options are enabled; the app switches to an enabled analysis tab when that stage begins. Diagnostic logs are appended to `debug.log` in the same `.rawsuite-starstacker` settings directory.
 
+### Screenshots
+
+![StarStacker screenshot 1](assets/screenshots/ss1.jpg)
+![StarStacker screenshot 2](assets/screenshots/ss2.jpg)
+![StarStacker screenshot 3](assets/screenshots/ss3.jpg)
+
 ## Command line
 
 Use the CLI executable to stack a folder of frames:
@@ -97,7 +103,7 @@ Supported raster formats include JPEG, PNG, and TIFF. RAW extensions are provide
 | :---: | :---: |
 | <img src="data/2025-09-27%20-%20Hali%20Country%20TL2_star_trail_resized.jpg" width="500"> | <img src="data/2025-09-27%20-%20Hali%20Country%20TL2_star_trail_ground_locked_sm300_resized.jpg" width="500"> |
 
-The `data/` folder contains sample images and motion diagnostic data; default outputs are written beside the source folder.
+The `data/` folder contains sample images and motion diagnostic data. Additional stacking and stabilization examples are in `assets/test-output/`; default outputs are written beside the source folder.
 
 ## Application identity
 

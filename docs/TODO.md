@@ -7,6 +7,10 @@
 
 ---
 
+### 01-12-2026
+
+- [ ] to check feasibility to have output DNG, preserving actual sensor data
+
 ### 30-11-2026
 
 - [x] stuck at analysing jitter 1/120 images. test folder S:\2025-09-19 - Iceland\Time Lapse\2025-09-27 - Hali Country TL2

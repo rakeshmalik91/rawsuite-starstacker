@@ -299,7 +299,9 @@ pub fn run_stack(
                     Err(error) => warnings.push(format!("Video export unavailable: {error:#}")),
                 }
             }
-            emit_preview(callback, current_stack);
+            if options.live_preview {
+                emit_preview(callback, current_stack);
+            }
         }
         emit_progress(
             callback,
@@ -407,7 +409,7 @@ pub fn run_stack(
             if options.save_steps && (processed_frames % 5 == 0 || index + 1 == total) {
                 write_jpeg(&output_path, &stacked_image, 90)?;
             }
-            if should_emit_preview(processed_frames) {
+            if options.live_preview && should_emit_preview(processed_frames) {
                 emit_preview(callback, &stacked_image);
             }
             emit_progress(
@@ -437,7 +439,9 @@ pub fn run_stack(
         )),
         Err(error) => warnings.push(format!("Could not copy EXIF metadata: {error:#}")),
     }
-    emit_preview(callback, &stacked_image);
+    if options.live_preview {
+        emit_preview(callback, &stacked_image);
+    }
     let result = StackResult {
         output_path,
         video_path: video_path.filter(|path| path.exists()),
@@ -521,6 +525,49 @@ fn auto_brightness_threshold(values: &[f32]) -> f32 {
     (mean + AUTO_BRIGHTNESS_FACTOR * variance.sqrt()).clamp(0.0, 1.0)
 }
 
+fn live_motion_analytics(
+    relative: &[RelativeMotion],
+    scale: f32,
+    star_stabilize: bool,
+    rotation_enabled: bool,
+) -> MotionAnalytics {
+    let (x_values, y_values, rotation_values, shear_values) = if star_stabilize {
+        (
+            relative.iter().map(|motion| motion.x / scale).collect(),
+            relative.iter().map(|motion| motion.y / scale).collect(),
+            Vec::new(),
+            Vec::new(),
+        )
+    } else {
+        let cleaned = median_filter_motion(relative);
+        let (mut x, mut y, mut rotation, mut shear) = (0.0, 0.0, 0.0, 0.0);
+        let mut x_values = Vec::with_capacity(cleaned.len());
+        let mut y_values = Vec::with_capacity(cleaned.len());
+        let mut rotation_values = Vec::with_capacity(cleaned.len());
+        let mut shear_values = Vec::with_capacity(cleaned.len());
+        for motion in cleaned {
+            x += motion.x;
+            y += motion.y;
+            rotation += motion.angle;
+            shear += motion.shear;
+            x_values.push(x / scale);
+            y_values.push(y / scale);
+            rotation_values.push(rotation.to_degrees());
+            shear_values.push(shear);
+        }
+        (x_values, y_values, rotation_values, shear_values)
+    };
+
+    MotionAnalytics {
+        raw_x: x_values,
+        raw_y: y_values,
+        raw_rotation: rotation_values,
+        raw_shear: shear_values,
+        use_rotation: rotation_enabled,
+        ..MotionAnalytics::default()
+    }
+}
+
 fn capture_motion(
     files: &[PathBuf],
     options: &StackOptions,
@@ -537,6 +584,7 @@ fn capture_motion(
     let mut previous_motion_features = None;
     let mut star_position = (0.0, 0.0);
     let mut scale = 1.0_f32;
+    let progress_step = (total / 100).max(1);
 
     for (index, path) in files.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -574,7 +622,7 @@ fn capture_motion(
             image.width().min(options.motion_width).max(1)
         };
         scale = target_width as f32 / image.width() as f32;
-        let target_height = ((image.height() as f32 * scale).round() as u32).max(1);
+        let target_height = ((image.height() as f32 * scale) as u32).max(1);
         let reduced = imageops::resize(&image, target_width, target_height, FilterType::Triangle);
         let gray = to_grayscale(&reduced);
         let current_motion_features =
@@ -630,13 +678,23 @@ fn capture_motion(
         if index == 0 || index % sample_step == 0 || index + 1 == total {
             samples.insert(index, gray);
         }
-        emit_progress(
-            callback,
-            Stage::Motion,
-            index + 1,
-            total,
-            format!("Analysing jitter: {}/{}", index + 1, total),
-        );
+        let progress_message = format!("Analysing jitter: {}/{}", index + 1, total);
+        if index % progress_step == 0 || index + 1 == total {
+            emit_motion_progress(
+                callback,
+                index + 1,
+                total,
+                progress_message,
+                live_motion_analytics(
+                    &relative,
+                    scale,
+                    options.star_stabilize,
+                    options.max_rotation_degrees > 0.0,
+                ),
+            );
+        } else {
+            emit_progress(callback, Stage::Motion, index + 1, total, progress_message);
+        }
     }
 
     if options.star_stabilize {
@@ -953,11 +1011,16 @@ fn polynomial_time_guide(values: &[f32], timestamps: Option<&[i64]>) -> Vec<f32>
         return values.to_vec();
     }
     let x: Vec<f32> = if let Some(timestamps) = timestamps {
-        let start = timestamps[0] as f32;
-        let range = (timestamps.last().unwrap_or(&timestamps[0]) - timestamps[0]).max(1) as f32;
+        let start = timestamps[0];
+        let range = timestamps
+            .last()
+            .copied()
+            .unwrap_or(start)
+            .saturating_sub(start)
+            .max(1) as f64;
         timestamps
             .iter()
-            .map(|value| (*value as f32 - start) / range)
+            .map(|value| (value.saturating_sub(start) as f64 / range) as f32)
             .collect()
     } else {
         let last = (values.len() - 1).max(1) as f32;
@@ -1072,7 +1135,7 @@ fn process_frame(
 fn to_grayscale(image: &RgbImage) -> GrayImage {
     GrayImage::from_fn(image.width(), image.height(), |x, y| {
         let [red, green, blue] = image.get_pixel(x, y).0;
-        let value = (red as u32 * 77 + green as u32 * 150 + blue as u32 * 29) >> 8;
+        let value = (red as u32 * 4_899 + green as u32 * 9_617 + blue as u32 * 1_868 + 8_192) >> 14;
         Luma([value as u8])
     })
 }
@@ -1103,6 +1166,23 @@ fn emit_progress(
         message,
         brightness: None,
         motion: None,
+    }));
+}
+
+fn emit_motion_progress(
+    callback: &(dyn Fn(StackEvent) + Sync),
+    current: usize,
+    total: usize,
+    message: String,
+    motion: MotionAnalytics,
+) {
+    callback(StackEvent::Progress(ProgressEvent {
+        stage: Stage::Motion,
+        current,
+        total,
+        message,
+        brightness: None,
+        motion: Some(motion),
     }));
 }
 
@@ -1454,6 +1534,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_ground_motion_reports_cumulative_samples() {
+        let analytics = live_motion_analytics(
+            &[
+                RelativeMotion::default(),
+                RelativeMotion {
+                    x: 1.5,
+                    y: -1.0,
+                    angle: 0.1,
+                    shear: 0.01,
+                },
+                RelativeMotion {
+                    x: 2.0,
+                    y: 0.5,
+                    angle: 0.2,
+                    shear: -0.02,
+                },
+            ],
+            0.5,
+            false,
+            true,
+        );
+
+        assert_eq!(analytics.raw_x, vec![0.0, 3.0, 7.0]);
+        assert_eq!(analytics.raw_y, vec![0.0, -2.0, -1.0]);
+        assert!((analytics.raw_rotation[2] - 0.3_f32.to_degrees()).abs() < 1e-5);
+        assert!(analytics.smooth_x.is_empty());
+        assert!(analytics.use_rotation);
+    }
+
+    #[test]
     fn lighten_blend_keeps_per_channel_maximum() {
         let mut stack = RgbImage::from_pixel(2, 1, image::Rgb([8, 70, 200]));
         let frame = RgbImage::from_pixel(2, 1, image::Rgb([80, 40, 255]));
@@ -1465,6 +1575,18 @@ mod tests {
     fn auto_threshold_ignores_failed_zero_measurements() {
         let threshold = auto_brightness_threshold(&[0.0, 0.4, 0.6]);
         assert!(threshold > 0.5 && threshold < 0.6);
+    }
+
+    #[test]
+    fn rotation_guide_is_independent_of_epoch_timestamp_offset() {
+        let angles = [0.0, 0.03, -0.02, 0.08, 0.04, 0.1, 0.05];
+        let relative = [0, 30, 60, 90, 150, 180, 240];
+        let epoch: Vec<i64> = relative.iter().map(|time| time + 1_700_000_000).collect();
+        let expected = polynomial_time_guide(&angles, Some(&relative));
+        let actual = polynomial_time_guide(&angles, Some(&epoch));
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+        }
     }
 
     #[test]

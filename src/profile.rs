@@ -30,6 +30,7 @@ pub struct UserProfile {
     pub output_path: String,
     pub output_touched: bool,
     pub limit: String,
+    pub frame_limit_enabled: bool,
     pub overwrite: bool,
     pub skip: bool,
     pub save_steps: bool,
@@ -45,6 +46,7 @@ pub struct UserProfile {
     pub brightness_threshold: f32,
     pub threads: usize,
     pub memory_limit_mb: usize,
+    pub disable_live_preview: bool,
     pub video_enabled: bool,
     pub video_mode: usize,
     pub video_fps: u32,
@@ -64,6 +66,7 @@ impl Default for UserProfile {
             output_path: String::new(),
             output_touched: false,
             limit: "0".into(),
+            frame_limit_enabled: false,
             overwrite: false,
             skip: false,
             save_steps: false,
@@ -79,6 +82,7 @@ impl Default for UserProfile {
             brightness_threshold: 0.9,
             threads: default_threads(),
             memory_limit_mb: 1024,
+            disable_live_preview: false,
             video_enabled: false,
             video_mode: 0,
             video_fps: 30,
@@ -132,16 +136,36 @@ pub fn save_user_profile(profile: &UserProfile) -> Result<()> {
 
 fn load_profile_from(path: &Path) -> (UserProfile, Option<String>) {
     match fs::read_to_string(path) {
-        Ok(contents) => match serde_json::from_str(&contents) {
-            Ok(profile) => (profile, None),
-            Err(error) => (
-                UserProfile::default(),
-                Some(format!(
-                    "Could not parse user profile {}: {error}",
-                    path.display()
-                )),
-            ),
-        },
+        Ok(contents) => {
+            let has_frame_limit_enabled = serde_json::from_str::<serde_json::Value>(&contents)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .as_object()
+                        .map(|object| object.contains_key("frame_limit_enabled"))
+                })
+                .unwrap_or(false);
+            match serde_json::from_str::<UserProfile>(&contents) {
+                Ok(mut profile) => {
+                    if !has_frame_limit_enabled {
+                        profile.frame_limit_enabled = profile
+                            .limit
+                            .trim()
+                            .parse::<usize>()
+                            .map(|limit| limit > 0)
+                            .unwrap_or(false);
+                    }
+                    (profile, None)
+                }
+                Err(error) => (
+                    UserProfile::default(),
+                    Some(format!(
+                        "Could not parse user profile {}: {error}",
+                        path.display()
+                    )),
+                ),
+            }
+        }
         Err(error) if error.kind() == ErrorKind::NotFound => (UserProfile::default(), None),
         Err(error) => (
             UserProfile::default(),
@@ -217,5 +241,20 @@ mod tests {
         let profile: UserProfile = serde_json::from_str("{}").unwrap();
 
         assert_eq!(profile.memory_limit_mb, 1024);
+        assert!(!profile.frame_limit_enabled);
+        assert!(!profile.disable_live_preview);
+    }
+
+    #[test]
+    fn older_profiles_with_a_frame_limit_keep_it_enabled() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profile.json");
+        fs::write(&path, r#"{"limit":"10"}"#).unwrap();
+
+        let (profile, warning) = load_profile_from(&path);
+
+        assert_eq!(warning, None);
+        assert!(profile.frame_limit_enabled);
+        assert_eq!(profile.limit, "10");
     }
 }
