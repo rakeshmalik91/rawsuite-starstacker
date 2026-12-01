@@ -43,6 +43,8 @@ By default, the JPEG is saved beside the source folder as `<folder name>.jpg`; w
 
 The desktop app saves its window layout, expanded sections, last selected folder and image, output path, and processing settings in `profile.json` under `.rawsuite-starstacker` in the user's home directory.
 
+The app starts on the Preview tab and shows progress while folders are scanned and previews are loaded. Brightness and Motion tabs appear only when their corresponding processing options are enabled; the app switches to an enabled analysis tab when that stage begins. Diagnostic logs are appended to `debug.log` in the same `.rawsuite-starstacker` settings directory.
+
 ## Command line
 
 Use the CLI executable to stack a folder of frames:

@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     fs::File,
-    io::BufWriter,
+    io::{BufReader, BufWriter},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
@@ -13,7 +13,7 @@ use image::{
     GrayImage, Luma, RgbImage,
     imageops::{self, FilterType},
 };
-use mp4::{AvcConfig, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig};
+use mp4::{AvcConfig, Mp4Config, Mp4Reader, Mp4Sample, Mp4Writer, TrackConfig};
 use openh264::{
     OpenH264API,
     encoder::{Encoder, EncoderConfig, FrameRate, FrameType},
@@ -31,9 +31,9 @@ use crate::{
         write_jpeg,
     },
     motion::{
-        AffineCorrection, RelativeMotion, brightest_star, compose_affine, estimate_ground_motion,
-        median_filter_motion, smooth_curve, smooth_curve_time_aware, track_star, warp_gray,
-        warp_rgb,
+        AffineCorrection, RelativeMotion, brightest_star, compose_affine, detect_ground_features,
+        estimate_ground_motion, estimate_ground_motion_with_features, median_filter_motion,
+        smooth_curve, smooth_curve_time_aware, track_star, warp_gray, warp_rgb,
     },
 };
 
@@ -45,6 +45,7 @@ const BYTES_PER_MIB: usize = 1024 * 1024;
 const ESTIMATED_BYTES_PER_PIXEL: usize = 16;
 const PREVIEW_MAX_EDGE: u32 = 960;
 const PREVIEW_EVERY_N_FRAMES: usize = 10;
+const VIDEO_SEGMENT_FRAMES: usize = 100;
 
 #[derive(Serialize)]
 struct MotionDataFile {
@@ -288,7 +289,12 @@ pub fn run_stack(
         if stacked.is_some() {
             let current_stack = stacked.as_ref().unwrap();
             if let Some(path) = video_path.as_deref() {
-                match VideoSink::new(path, current_stack, options.video_fps, options.video_width) {
+                match VideoRecorder::new(
+                    path,
+                    current_stack,
+                    options.video_fps,
+                    options.video_width,
+                ) {
                     Ok(sink) => video = Some(sink),
                     Err(error) => warnings.push(format!("Video export unavailable: {error:#}")),
                 }
@@ -376,15 +382,25 @@ pub fn run_stack(
 
             merge_lighten(&mut stacked_image, &frame);
             processed_frames += 1;
-            if let Some(sink) = video.as_mut() {
+            if let Some(recorder) = video.as_mut() {
                 let video_frame = match options.video_mode {
                     Some(VideoMode::Trail) => &stacked_image,
                     Some(VideoMode::NoTrail) => &frame,
                     None => unreachable!(),
                 };
-                if let Err(error) = sink.write_frame(video_frame) {
-                    warnings.push(format!("Video export stopped: {error:#}"));
-                    video = None;
+                let video_error = recorder.write_frame(video_frame).err();
+                if let Some(error) = video_error {
+                    if let Some(recorder) = video.take() {
+                        match recorder.finish() {
+                            Ok(()) => warnings.push(format!(
+                                "Video export stopped after {processed_frames} frames: {error:#}. A partial video was saved to {}",
+                                video_path.as_deref().unwrap().display()
+                            )),
+                            Err(finalize_error) => warnings.push(format!(
+                                "Video export stopped after {processed_frames} frames: {error:#}. Could not finalize partial video: {finalize_error:#}"
+                            )),
+                        }
+                    }
                 }
             }
 
@@ -405,8 +421,8 @@ pub fn run_stack(
         }
     }
 
-    if let Some(sink) = video.take() {
-        if let Err(error) = sink.finish() {
+    if let Some(recorder) = video.take() {
+        if let Err(error) = recorder.finish() {
             warnings.push(format!("Could not finalize video output: {error:#}"));
         }
     }
@@ -518,6 +534,7 @@ fn capture_motion(
     let mut relative = Vec::with_capacity(total);
     let mut first_gray = None;
     let mut previous_gray = None;
+    let mut previous_motion_features = None;
     let mut star_position = (0.0, 0.0);
     let mut scale = 1.0_f32;
 
@@ -525,6 +542,18 @@ fn capture_motion(
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
+        emit_progress(
+            callback,
+            Stage::Motion,
+            index,
+            total,
+            format!(
+                "Loading motion reference {}/{}: {}",
+                index + 1,
+                total,
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ),
+        );
         let motion_brightness = if crate::image_io::is_raw_image(path) {
             8.0
         } else {
@@ -532,6 +561,13 @@ fn capture_motion(
         };
         let image = decode_rgb(path, motion_brightness)
             .with_context(|| format!("Reading motion reference {}", path.display()))?;
+        emit_progress(
+            callback,
+            Stage::Motion,
+            index,
+            total,
+            format!("Estimating jitter {}/{}", index + 1, total),
+        );
         let target_width = if options.motion_width == 0 {
             image.width()
         } else {
@@ -541,11 +577,18 @@ fn capture_motion(
         let target_height = ((image.height() as f32 * scale).round() as u32).max(1);
         let reduced = imageops::resize(&image, target_width, target_height, FilterType::Triangle);
         let gray = to_grayscale(&reduced);
+        let current_motion_features =
+            if !options.star_stabilize && options.max_rotation_degrees > 0.0 {
+                Some(detect_ground_features(&gray))
+            } else {
+                None
+            };
 
         if index == 0 {
             star_position = brightest_star(&gray);
             first_gray = Some(gray.clone());
             previous_gray = Some(gray.clone());
+            previous_motion_features = current_motion_features;
             relative.push(RelativeMotion::default());
         } else if options.star_stabilize {
             let (new_position, _) =
@@ -558,13 +601,31 @@ fn capture_motion(
             });
             previous_gray = Some(gray.clone());
         } else {
-            relative.push(estimate_ground_motion(
-                previous_gray.as_ref().unwrap(),
-                &gray,
-                options.max_rotation_degrees,
-                options.ground_shear,
-            ));
+            let previous = previous_gray.as_ref().unwrap();
+            let motion = match (
+                previous_motion_features.as_ref(),
+                current_motion_features.as_ref(),
+            ) {
+                (Some(previous_features), Some(current_features)) => {
+                    estimate_ground_motion_with_features(
+                        previous,
+                        &gray,
+                        options.max_rotation_degrees,
+                        options.ground_shear,
+                        previous_features,
+                        current_features,
+                    )
+                }
+                _ => estimate_ground_motion(
+                    previous,
+                    &gray,
+                    options.max_rotation_degrees,
+                    options.ground_shear,
+                ),
+            };
+            relative.push(motion);
             previous_gray = Some(gray.clone());
+            previous_motion_features = current_motion_features;
         }
         if index == 0 || index % sample_step == 0 || index + 1 == total {
             samples.insert(index, gray);
@@ -691,7 +752,8 @@ fn capture_motion(
         smooth_shear: shear_guide.clone(),
         use_rotation,
     };
-    let _ = std::fs::create_dir_all("data");
+    let diagnostics_dir = crate::profile::user_settings_dir();
+    let diagnostics_path = diagnostics_dir.join("jitter_data.json");
     let motion_file = MotionDataFile {
         files: files
             .iter()
@@ -714,8 +776,13 @@ fn capture_motion(
     };
     match serde_json::to_vec_pretty(&motion_file) {
         Ok(bytes) => {
-            if let Err(error) = std::fs::write("data/jitter_data.json", bytes) {
-                eprintln!("Could not write motion diagnostics: {error}");
+            if let Err(error) = std::fs::create_dir_all(&diagnostics_dir)
+                .and_then(|()| std::fs::write(&diagnostics_path, bytes))
+            {
+                eprintln!(
+                    "Could not write motion diagnostics to {}: {error}",
+                    diagnostics_path.display()
+                );
             }
         }
         Err(error) => eprintln!("Could not serialize motion diagnostics: {error}"),
@@ -1050,10 +1117,13 @@ fn video_output_path(output: &Path) -> PathBuf {
 struct VideoSink {
     encoder: Encoder,
     writer: Mp4Writer<BufWriter<File>>,
+    path: PathBuf,
     width: u32,
     height: u32,
     fps: u32,
     frame_index: u64,
+    sequence_parameter_set: Vec<u8>,
+    picture_parameter_set: Vec<u8>,
 }
 
 impl VideoSink {
@@ -1088,10 +1158,13 @@ impl VideoSink {
                     timescale: 1000,
                 },
             )?,
+            path: path.to_path_buf(),
             width,
             height,
             fps: fps.max(1),
             frame_index: 0,
+            sequence_parameter_set: Vec::new(),
+            picture_parameter_set: Vec::new(),
         };
         sink.encode_frame(first_frame, true)?;
         Ok(sink)
@@ -1130,6 +1203,8 @@ impl VideoSink {
                 .find(|nal| nal.first().map(|byte| byte & 0x1f) == Some(8))
                 .cloned()
                 .ok_or_else(|| anyhow!("H.264 stream has no picture parameter set"))?;
+            self.sequence_parameter_set = sequence_parameter_set.clone();
+            self.picture_parameter_set = picture_parameter_set.clone();
             self.writer.add_track(&TrackConfig::from(AvcConfig {
                 width: self.width as u16,
                 height: self.height as u16,
@@ -1167,6 +1242,175 @@ impl VideoSink {
         self.writer.write_end()?;
         Ok(())
     }
+}
+
+struct VideoRecorder {
+    output_path: PathBuf,
+    temp_dir: tempfile::TempDir,
+    fps: u32,
+    max_width: u32,
+    width: u32,
+    height: u32,
+    sequence_parameter_set: Vec<u8>,
+    picture_parameter_set: Vec<u8>,
+    segments: Vec<PathBuf>,
+    current: Option<VideoSink>,
+    frames_in_current_segment: usize,
+}
+
+impl VideoRecorder {
+    fn new(output_path: &Path, first_frame: &RgbImage, fps: u32, max_width: u32) -> Result<Self> {
+        let parent = output_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let temp_dir = tempfile::Builder::new()
+            .prefix("rawsuite-starstacker-video-")
+            .tempdir_in(parent)
+            .with_context(|| {
+                format!("Creating temporary video segments in {}", parent.display())
+            })?;
+        let segment_path = temp_dir.path().join("segment-00000.mp4");
+        let first = VideoSink::new(&segment_path, first_frame, fps, max_width)?;
+        let recorder = Self {
+            output_path: output_path.to_path_buf(),
+            temp_dir,
+            fps: fps.max(1),
+            max_width,
+            width: first.width,
+            height: first.height,
+            sequence_parameter_set: first.sequence_parameter_set.clone(),
+            picture_parameter_set: first.picture_parameter_set.clone(),
+            segments: Vec::new(),
+            current: Some(first),
+            frames_in_current_segment: 1,
+        };
+        Ok(recorder)
+    }
+
+    fn write_frame(&mut self, frame: &RgbImage) -> Result<()> {
+        if self.current.is_none() {
+            let segment_path = self
+                .temp_dir
+                .path()
+                .join(format!("segment-{:05}.mp4", self.segments.len()));
+            self.current = Some(VideoSink::new(
+                &segment_path,
+                frame,
+                self.fps,
+                self.max_width,
+            )?);
+            self.frames_in_current_segment = 1;
+        } else {
+            self.current
+                .as_mut()
+                .context("Video encoder is unavailable")?
+                .write_frame(frame)?;
+            self.frames_in_current_segment += 1;
+            if self.frames_in_current_segment >= VIDEO_SEGMENT_FRAMES {
+                self.finish_current_segment()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_current_segment(&mut self) -> Result<()> {
+        if let Some(sink) = self.current.take() {
+            let path = sink.path.clone();
+            sink.finish()
+                .with_context(|| format!("Finalizing video segment {}", path.display()))?;
+            self.segments.push(path);
+            merge_video_segments(
+                &self.segments,
+                &self.output_path,
+                self.width,
+                self.height,
+                &self.sequence_parameter_set,
+                &self.picture_parameter_set,
+            )
+            .context("Saving video checkpoint")?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.finish_current_segment()
+    }
+}
+
+fn merge_video_segments(
+    segments: &[PathBuf],
+    output_path: &Path,
+    width: u32,
+    height: u32,
+    sequence_parameter_set: &[u8],
+    picture_parameter_set: &[u8],
+) -> Result<()> {
+    let parent = output_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temp_output = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("Creating video checkpoint in {}", parent.display()))?;
+    let mut writer = Mp4Writer::write_start(
+        BufWriter::new(temp_output.reopen()?),
+        &Mp4Config {
+            major_brand: "isom".parse()?,
+            minor_version: 512,
+            compatible_brands: vec![
+                "isom".parse()?,
+                "iso2".parse()?,
+                "avc1".parse()?,
+                "mp41".parse()?,
+            ],
+            timescale: 1000,
+        },
+    )?;
+    writer.add_track(&TrackConfig::from(AvcConfig {
+        width: width as u16,
+        height: height as u16,
+        seq_param_set: sequence_parameter_set.to_vec(),
+        pic_param_set: picture_parameter_set.to_vec(),
+    }))?;
+
+    let mut start_time = 0_u64;
+    for path in segments {
+        let file = File::open(path)
+            .with_context(|| format!("Opening video segment {}", path.display()))?;
+        let file_size = file.metadata()?.len();
+        let mut reader = Mp4Reader::read_header(BufReader::new(file), file_size)
+            .with_context(|| format!("Reading video segment {}", path.display()))?;
+        let track_id = reader
+            .tracks()
+            .keys()
+            .next()
+            .copied()
+            .context("Video segment has no track")?;
+        let sample_count = reader.sample_count(track_id)?;
+        for sample_index in 1..=sample_count {
+            let mut sample = reader
+                .read_sample(track_id, sample_index)?
+                .with_context(|| format!("Missing sample {sample_index} in {}", path.display()))?;
+            sample.start_time = start_time;
+            start_time = start_time.saturating_add(sample.duration as u64);
+            writer.write_sample(1, &sample)?;
+        }
+    }
+    writer.write_end()?;
+    let writer = writer.into_writer();
+    drop(
+        writer
+            .into_inner()
+            .context("Flushing video checkpoint to disk")?,
+    );
+    temp_output.persist(output_path).map_err(|error| {
+        anyhow!(
+            "Replacing video checkpoint {}: {}",
+            output_path.display(),
+            error.error
+        )
+    })?;
+    Ok(())
 }
 
 fn video_dimensions(source_width: u32, source_height: u32, max_width: u32) -> (u32, u32) {
@@ -1234,6 +1478,47 @@ mod tests {
         assert_eq!(video_dimensions(5000, 3000, 0), (3600, 2160));
         assert_eq!(video_dimensions(3000, 5000, 0), (2160, 3600));
         assert_eq!(video_dimensions(8000, 3000, 1920), (1920, 720));
+    }
+
+    #[test]
+    fn video_recorder_checkpoints_and_merges_segments() {
+        let directory = tempfile::tempdir().unwrap();
+        let output_path = directory.path().join("stack.mp4");
+        let frame = |value: u8| {
+            RgbImage::from_pixel(320, 240, image::Rgb([value, value.wrapping_add(50), 140]))
+        };
+        let first = frame(0);
+        let mut recorder = VideoRecorder::new(&output_path, &first, 30, 3840).unwrap();
+        for index in 1..=VIDEO_SEGMENT_FRAMES {
+            recorder.write_frame(&frame((index % 200) as u8)).unwrap();
+        }
+        let file = File::open(&output_path).unwrap();
+        let file_size = file.metadata().unwrap().len();
+        let checkpoint = Mp4Reader::read_header(BufReader::new(file), file_size).unwrap();
+        let checkpoint_track = *checkpoint.tracks().keys().next().unwrap();
+        assert_eq!(
+            checkpoint.sample_count(checkpoint_track).unwrap(),
+            VIDEO_SEGMENT_FRAMES as u32
+        );
+        drop(checkpoint);
+
+        recorder.finish().unwrap();
+
+        let file = File::open(&output_path).unwrap();
+        let file_size = file.metadata().unwrap().len();
+        let mut reader = Mp4Reader::read_header(BufReader::new(file), file_size).unwrap();
+        let track_id = *reader.tracks().keys().next().unwrap();
+        assert_eq!(
+            reader.sample_count(track_id).unwrap(),
+            (VIDEO_SEGMENT_FRAMES + 1) as u32
+        );
+        assert!(
+            reader
+                .read_sample(track_id, VIDEO_SEGMENT_FRAMES as u32 + 1)
+                .unwrap()
+                .unwrap()
+                .is_sync
+        );
     }
 
     #[test]

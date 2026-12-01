@@ -23,6 +23,8 @@ The default JPEG is written beside the source directory as `<folder name>.jpg`, 
 
 The desktop profile at `~/.rawsuite-starstacker/profile.json` stores window geometry, section expansion, the last selected folder and image, output path, and processing settings.
 
+The desktop app starts on Preview. Folder discovery runs asynchronously and reports scan progress while image previews and thumbnails load. Brightness and Motion tabs are shown only when their corresponding processing options are enabled, and the app switches to an enabled analysis tab when that stage starts. The app appends diagnostic messages to `debug.log` in the user settings directory.
+
 ### Input and brightness filtering
 
 The stacker reads supported image files directly within the selected folder and sorts their paths before processing. Raster inputs include JPEG, PNG, and TIFF; RAW extensions are supplied by Rawler.
@@ -44,7 +46,7 @@ Motion analysis runs only when ground or star stabilization is selected; both ar
 - **Ground shear** optionally estimates a small horizontal shear from the translation difference between the left and right halves of the ground region.
 - **Star stabilization** finds the brightest point in the first frame and tracks it across the sequence with local phase correlation.
 
-Relative motion is cleaned and accumulated before smoothing. Translation and shear curves use detrending and Gaussian smoothing; translation can use EXIF capture times when available. Rotation uses a time-based polynomial guide. The difference between the measured and smoothed paths becomes each frame's affine correction. Motion diagnostics are reported in the GUI and written to `data/jitter_data.json`.
+Relative motion is cleaned and accumulated before smoothing. Translation and shear curves use detrending and Gaussian smoothing; translation can use EXIF capture times when available. Rotation uses a time-based polynomial guide. The difference between the measured and smoothed paths becomes each frame's affine correction. Motion diagnostics are reported in the GUI and written to `jitter_data.json` in the user settings directory.
 
 ### Decode, transform, and stack
 
@@ -68,6 +70,7 @@ Optional MP4 output uses OpenH264 for H.264 encoding and the Rust `mp4` crate fo
 
 - `trail` records the progressive Lighten blend.
 - `no-trail` records individual frames, using motion-corrected frames when stabilization is enabled.
+- MP4 segments are finalized every 100 frames and atomically stream-copied into the requested output as playable checkpoints. If encoding fails, the last completed batch remains available as a playable partial video.
 
 Video dimensions preserve aspect ratio, are adjusted to even pixel dimensions, and fit OpenH264's 3840x2160 landscape or 2160x3840 portrait limits. No FFmpeg executable is used.
 

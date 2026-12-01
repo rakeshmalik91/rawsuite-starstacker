@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    io::Write,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -19,7 +20,7 @@ use crate::{
     BrightnessAnalytics, BrightnessLimit, MotionAnalytics, ProgressEvent, StackEvent, StackOptions,
     StackResult, VideoMode, default_output_path, default_output_path_with_limit,
     image_io::{decode_thumbnail, is_supported_image},
-    profile::{UserProfile, load_user_profile, save_user_profile},
+    profile::{UserProfile, load_user_profile, open_user_debug_log, save_user_profile},
     resolve_output_path_variables,
     stacker::run_stack,
 };
@@ -34,16 +35,6 @@ enum AppTab {
 }
 
 impl AppTab {
-    fn from_profile_index(index: usize) -> Self {
-        match index {
-            1 => Self::Brightness,
-            2 => Self::Motion,
-            3 => Self::Output,
-            4 => Self::Logs,
-            _ => Self::Preview,
-        }
-    }
-
     fn profile_index(self) -> usize {
         match self {
             Self::Preview => 0,
@@ -59,6 +50,8 @@ enum UiMessage {
     Stack(StackEvent),
     InputPreview(PathBuf, Result<RgbImage, String>),
     Thumbnail(u64, PathBuf, Result<RgbImage, String>),
+    DirectoryScanProgress(u64, usize),
+    DirectoryLoaded(u64, PathBuf, Result<Vec<PathBuf>, String>),
 }
 
 pub struct StarTrailApp {
@@ -69,6 +62,10 @@ pub struct StarTrailApp {
     output_touched: bool,
     files: Vec<PathBuf>,
     selected_file: Option<PathBuf>,
+    loading_directory: Option<PathBuf>,
+    loading_selection: Option<PathBuf>,
+    loading_entries_examined: usize,
+    load_generation: Arc<AtomicU64>,
     thumbnails: HashMap<PathBuf, TextureHandle>,
     thumbnail_errors: HashMap<PathBuf, String>,
     thumbnail_requests: HashSet<PathBuf>,
@@ -101,6 +98,9 @@ pub struct StarTrailApp {
     running: bool,
     cancellation: Arc<AtomicBool>,
     progress: Option<ProgressEvent>,
+    progress_stage_started_at: Option<Instant>,
+    progress_stage_start_current: usize,
+    progress_eta: Option<Duration>,
     brightness: Option<BrightnessAnalytics>,
     motion: Option<MotionAnalytics>,
     result: Option<StackResult>,
@@ -113,6 +113,7 @@ pub struct StarTrailApp {
     splash_started_at: Instant,
     splash_logo: TextureHandle,
     profile: UserProfile,
+    debug_log: Option<std::io::BufWriter<std::fs::File>>,
     profile_dirty: bool,
     last_profile_save: Instant,
 }
@@ -128,6 +129,11 @@ impl StarTrailApp {
         context.egui_ctx.set_visuals(egui::Visuals::dark());
         let splash_logo = load_splash_logo(&context.egui_ctx);
         let (sender, receiver) = unbounded();
+        let debug_log_result = open_user_debug_log();
+        let (debug_log, debug_log_error) = match debug_log_result {
+            Ok(log) => (Some(log), None),
+            Err(error) => (None, Some(format!("{error:#}"))),
+        };
         let (thumbnail_sender, thumbnail_receiver) = unbounded::<(u64, PathBuf)>();
         let thumbnail_generation = Arc::new(AtomicU64::new(0));
         let worker_generation = Arc::clone(&thumbnail_generation);
@@ -177,6 +183,10 @@ impl StarTrailApp {
             } else {
                 None
             },
+            loading_directory: None,
+            loading_selection: None,
+            loading_entries_examined: 0,
+            load_generation: Arc::new(AtomicU64::new(0)),
             thumbnails: HashMap::new(),
             thumbnail_errors: HashMap::new(),
             thumbnail_requests: HashSet::new(),
@@ -184,7 +194,7 @@ impl StarTrailApp {
             thumbnail_generation,
             input_preview: None,
             stack_preview: None,
-            active_tab: AppTab::from_profile_index(profile.active_tab),
+            active_tab: AppTab::Preview,
             section_open_states: profile.section_open_states.clone(),
             limit: profile.limit.clone(),
             overwrite: profile.overwrite,
@@ -209,6 +219,9 @@ impl StarTrailApp {
             running: false,
             cancellation: Arc::new(AtomicBool::new(false)),
             progress: None,
+            progress_stage_started_at: None,
+            progress_stage_start_current: 0,
+            progress_eta: None,
             brightness: None,
             motion: None,
             result: None,
@@ -221,6 +234,7 @@ impl StarTrailApp {
             splash_started_at: Instant::now(),
             splash_logo,
             profile,
+            debug_log,
             profile_dirty: false,
             last_profile_save: Instant::now(),
         };
@@ -242,6 +256,12 @@ impl StarTrailApp {
             if !app.status_error {
                 app.set_status(warning, true);
             }
+        }
+        if let Some(error) = debug_log_error {
+            eprintln!("Could not open StarStacker debug log: {error}");
+            app.set_status(format!("Could not open debug log: {error}"), true);
+        } else {
+            app.log("StarStacker started.".into());
         }
         app
     }
@@ -339,46 +359,40 @@ impl StarTrailApp {
     }
 
     fn load_directory(&mut self, directory: &Path) {
+        let generation = self.load_generation.fetch_add(1, Ordering::Relaxed) + 1;
         self.thumbnail_generation.fetch_add(1, Ordering::Relaxed);
         self.thumbnails.clear();
         self.thumbnail_errors.clear();
         self.thumbnail_requests.clear();
         self.source_path = directory.display().to_string();
-        let read_dir = match std::fs::read_dir(directory) {
-            Ok(entries) => entries,
-            Err(error) => {
-                self.set_status(format!("Could not read folder: {error}"), true);
-                self.files.clear();
-                return;
-            }
-        };
-        let mut files: Vec<PathBuf> = read_dir
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| path.is_file() && is_supported_image(path))
-            .collect();
-        files.sort();
-        let preferred_selection = self.selected_file.take();
-        self.files = files;
-        self.selected_file = preferred_selection
-            .filter(|path| self.files.contains(path))
-            .or_else(|| self.files.first().cloned());
+        self.loading_directory = Some(directory.to_path_buf());
+        self.loading_selection = self.selected_file.take();
+        self.loading_entries_examined = 0;
+        self.files.clear();
+        self.selected_file = None;
         self.input_preview = None;
         self.stack_preview = None;
         self.result = None;
         self.brightness = None;
         self.motion = None;
         self.logs.clear();
-        if self.files.is_empty() {
-            self.set_status("No supported images found in this folder.".into(), true);
-        } else {
-            self.set_status(format!("Loaded {} images.", self.files.len()), false);
-            if !self.output_touched {
-                self.update_default_output();
-            }
-            if let Some(path) = self.selected_file.clone() {
-                self.request_preview(path);
-            }
-        }
+        self.active_tab = AppTab::Preview;
+        self.set_status(
+            format!("Loading images from {}…", directory.display()),
+            false,
+        );
+        self.log(format!("Loading image folder: {}", directory.display()));
+
+        let directory = directory.to_path_buf();
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            let progress_sender = sender.clone();
+            let result = scan_directory(&directory, |examined| {
+                let _ =
+                    progress_sender.send(UiMessage::DirectoryScanProgress(generation, examined));
+            });
+            let _ = sender.send(UiMessage::DirectoryLoaded(generation, directory, result));
+        });
     }
 
     fn update_default_output(&mut self) {
@@ -598,6 +612,9 @@ impl StarTrailApp {
         self.cancellation.store(false, Ordering::Relaxed);
         self.running = true;
         self.progress = None;
+        self.progress_stage_started_at = None;
+        self.progress_stage_start_current = 0;
+        self.progress_eta = None;
         self.result = None;
         self.stack_preview = None;
         self.logs.clear();
@@ -645,7 +662,10 @@ impl StarTrailApp {
                                 self.input_preview =
                                     Some(upload_texture(context, "input-preview", &image))
                             }
-                            Err(error) => self.set_status(format!("Preview failed: {error}"), true),
+                            Err(error) => {
+                                self.set_status(format!("Preview failed: {error}"), true);
+                                self.log(format!("Preview failed for {}: {error}", path.display()));
+                            }
                         }
                     }
                 }
@@ -659,7 +679,71 @@ impl StarTrailApp {
                                 );
                             }
                             Err(error) => {
+                                self.log(format!(
+                                    "Thumbnail failed for {}: {error}",
+                                    path.display()
+                                ));
                                 self.thumbnail_errors.insert(path, error);
+                            }
+                        }
+                    }
+                }
+                UiMessage::DirectoryScanProgress(generation, examined) => {
+                    if generation == self.load_generation.load(Ordering::Relaxed) {
+                        self.loading_entries_examined = examined;
+                        self.set_status(
+                            format!("Scanning folder… {examined} entries checked."),
+                            false,
+                        );
+                    }
+                }
+                UiMessage::DirectoryLoaded(generation, directory, result) => {
+                    if generation == self.load_generation.load(Ordering::Relaxed) {
+                        self.loading_directory = None;
+                        match result {
+                            Ok(files) => {
+                                self.files = files;
+                                self.selected_file = self
+                                    .loading_selection
+                                    .take()
+                                    .filter(|path| self.files.contains(path))
+                                    .or_else(|| self.files.first().cloned());
+                                if self.files.is_empty() {
+                                    self.set_status(
+                                        "No supported images found in this folder.".into(),
+                                        true,
+                                    );
+                                    self.log(format!(
+                                        "No supported images found in {}",
+                                        directory.display()
+                                    ));
+                                } else {
+                                    self.set_status(
+                                        format!("Loaded {} images.", self.files.len()),
+                                        false,
+                                    );
+                                    self.log(format!(
+                                        "Loaded {} images from {}",
+                                        self.files.len(),
+                                        directory.display()
+                                    ));
+                                    if !self.output_touched {
+                                        self.update_default_output();
+                                    }
+                                    if let Some(path) = self.selected_file.clone() {
+                                        self.request_preview(path);
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                self.loading_selection = None;
+                                self.files.clear();
+                                self.selected_file = None;
+                                self.set_status(format!("Could not load folder: {error}"), true);
+                                self.log(format!(
+                                    "Could not load folder {}: {error}",
+                                    directory.display()
+                                ));
                             }
                         }
                     }
@@ -673,13 +757,35 @@ impl StarTrailApp {
                     if let Some(analytics) = progress.motion.clone() {
                         self.motion = Some(analytics);
                     }
-                    if self
+                    let stage_changed = self
                         .progress
                         .as_ref()
                         .map(|previous| previous.stage != progress.stage)
-                        .unwrap_or(true)
-                    {
+                        .unwrap_or(true);
+                    if stage_changed {
                         self.log(format!("--- {:?} ---", progress.stage));
+                        self.progress_stage_started_at = Some(Instant::now());
+                        self.progress_stage_start_current = progress.current;
+                        self.progress_eta = None;
+                        match progress.stage {
+                            crate::Stage::Brightness if self.brightness_mode != 1 => {
+                                self.active_tab = AppTab::Brightness
+                            }
+                            crate::Stage::Motion
+                                if self.ground_stabilize || self.star_stabilize =>
+                            {
+                                self.active_tab = AppTab::Motion
+                            }
+                            _ => {}
+                        }
+                    } else if let Some(started_at) = self.progress_stage_started_at {
+                        self.progress_eta = estimate_stage_remaining(
+                            started_at.elapsed(),
+                            progress
+                                .current
+                                .saturating_sub(self.progress_stage_start_current),
+                            progress.total.saturating_sub(progress.current),
+                        );
                     }
                     self.log(progress.message.clone());
                     self.progress = Some(progress);
@@ -730,9 +836,20 @@ impl StarTrailApp {
     }
 
     fn log(&mut self, message: String) {
-        self.logs.push(message);
+        self.logs.push(message.clone());
         if self.logs.len() > 1500 {
             self.logs.drain(..500);
+        }
+        let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let write_error = self.debug_log.as_mut().and_then(|log| {
+            writeln!(log, "[{timestamp}] {message}")
+                .and_then(|()| log.flush())
+                .err()
+        });
+        if let Some(error) = write_error {
+            self.debug_log = None;
+            eprintln!("Could not write StarStacker debug log: {error}");
+            self.set_status(format!("Could not write debug log: {error}"), true);
         }
     }
 
@@ -1027,6 +1144,9 @@ impl StarTrailApp {
                         };
                         ui.add(egui::ProgressBar::new(fraction.clamp(0.0, 1.0)).show_percentage());
                         ui.label(format!("{:?}: {}", progress.stage, progress.message));
+                        if let Some(eta) = self.progress_eta {
+                            ui.label(format!("ETA for this stage: {}", format_eta(eta)));
+                        }
                     }
                 }
             });
@@ -1034,14 +1154,43 @@ impl StarTrailApp {
 
     fn draw_main(&mut self, root_ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(root_ui, |ui| {
+            if let Some(directory) = &self.loading_directory {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(28.0);
+                    ui.spinner();
+                    ui.heading("Loading image data");
+                    ui.label(directory.display().to_string());
+                    ui.label(format!(
+                        "{} directory entries checked",
+                        self.loading_entries_examined
+                    ));
+                    ui.add(
+                        egui::ProgressBar::new(0.0)
+                            .desired_width(280.0)
+                            .animate(true),
+                    );
+                });
+                return;
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.active_tab, AppTab::Preview, "Preview");
-                ui.selectable_value(&mut self.active_tab, AppTab::Brightness, "Brightness");
-                ui.selectable_value(&mut self.active_tab, AppTab::Motion, "Motion");
+                if self.brightness_mode != 1 {
+                    ui.selectable_value(&mut self.active_tab, AppTab::Brightness, "Brightness");
+                }
+                if self.ground_stabilize || self.star_stabilize {
+                    ui.selectable_value(&mut self.active_tab, AppTab::Motion, "Motion");
+                }
                 ui.selectable_value(&mut self.active_tab, AppTab::Output, "Output");
                 ui.selectable_value(&mut self.active_tab, AppTab::Logs, "Logs");
             });
             ui.separator();
+            if (self.active_tab == AppTab::Brightness && self.brightness_mode == 1)
+                || (self.active_tab == AppTab::Motion
+                    && !self.ground_stabilize
+                    && !self.star_stabilize)
+            {
+                self.active_tab = AppTab::Preview;
+            }
             match self.active_tab {
                 AppTab::Preview => self.draw_preview(ui),
                 AppTab::Brightness => self.draw_brightness(ui),
@@ -1073,6 +1222,11 @@ impl StarTrailApp {
                 if let Some(texture) = preview {
                     let size = fit_texture(texture, ui.available_size());
                     ui.add(egui::Image::new((texture.id(), size)).fit_to_exact_size(size));
+                } else if self.selected_file.is_some() {
+                    ui.vertical_centered(|ui| {
+                        ui.spinner();
+                        ui.label("Loading frame preview…");
+                    });
                 } else {
                     ui.label(
                         RichText::new("Select a frame to preview it")
@@ -1401,6 +1555,39 @@ impl Drop for StarTrailApp {
     }
 }
 
+fn scan_directory(
+    directory: &Path,
+    mut report_progress: impl FnMut(usize),
+) -> Result<Vec<PathBuf>, String> {
+    let entries = std::fs::read_dir(directory)
+        .map_err(|error| format!("Could not read {}: {error}", directory.display()))?;
+    let mut files = Vec::new();
+    let mut examined = 0;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "Could not read an entry in {}: {error}",
+                directory.display()
+            )
+        })?;
+        examined += 1;
+        if examined % 16 == 0 {
+            report_progress(examined);
+        }
+        let path = entry.path();
+        if is_supported_image(&path) {
+            let metadata = std::fs::metadata(&path)
+                .map_err(|error| format!("Could not inspect {}: {error}", path.display()))?;
+            if metadata.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    report_progress(examined);
+    Ok(files)
+}
+
 fn upload_texture(context: &egui::Context, name: &str, image: &RgbImage) -> TextureHandle {
     let color_image = egui::ColorImage::from_rgb(
         [image.width() as usize, image.height() as usize],
@@ -1637,5 +1824,77 @@ fn shorten(value: &str, max_chars: usize) -> String {
         format!("{prefix}…")
     } else {
         prefix
+    }
+}
+
+fn estimate_stage_remaining(
+    elapsed: Duration,
+    completed_since_start: usize,
+    remaining: usize,
+) -> Option<Duration> {
+    if elapsed < Duration::from_secs(2) || completed_since_start == 0 || remaining == 0 {
+        return None;
+    }
+
+    let seconds_per_unit = elapsed.as_secs_f64() / completed_since_start as f64;
+    let remaining_seconds = seconds_per_unit * remaining as f64;
+    remaining_seconds
+        .is_finite()
+        .then(|| Duration::from_secs_f64(remaining_seconds.min(u64::MAX as f64)))
+}
+
+fn format_eta(eta: Duration) -> String {
+    let total_seconds = eta.as_secs();
+    let hours = total_seconds / 3600;
+    let minutes = (total_seconds % 3600) / 60;
+    let seconds = total_seconds % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_scan_filters_supported_files_and_reports_progress() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("frame-b.jpg"), b"").unwrap();
+        std::fs::write(directory.path().join("frame-a.png"), b"").unwrap();
+        std::fs::write(directory.path().join("notes.txt"), b"").unwrap();
+        let mut progress = Vec::new();
+
+        let files = scan_directory(directory.path(), |examined| progress.push(examined)).unwrap();
+
+        assert_eq!(
+            files,
+            vec![
+                directory.path().join("frame-a.png"),
+                directory.path().join("frame-b.jpg")
+            ]
+        );
+        assert_eq!(progress.last(), Some(&3));
+    }
+
+    #[test]
+    fn eta_requires_a_progress_sample_and_estimates_remaining_stage_time() {
+        assert_eq!(estimate_stage_remaining(Duration::from_secs(1), 2, 8), None);
+        assert_eq!(
+            estimate_stage_remaining(Duration::from_secs(10), 0, 8),
+            None
+        );
+        assert_eq!(
+            estimate_stage_remaining(Duration::from_secs(10), 2, 8),
+            Some(Duration::from_secs(40))
+        );
+    }
+
+    #[test]
+    fn eta_formats_with_optional_hours() {
+        assert_eq!(format_eta(Duration::from_secs(65)), "01:05");
+        assert_eq!(format_eta(Duration::from_secs(3661)), "1:01:01");
     }
 }

@@ -1,7 +1,8 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::ErrorKind,
+    fs::OpenOptions,
+    io::{BufWriter, ErrorKind},
     path::{Path, PathBuf},
 };
 
@@ -95,13 +96,30 @@ impl UserProfile {
 }
 
 pub fn user_profile_path() -> PathBuf {
-    let data_dir = std::env::var_os("USERPROFILE")
+    user_settings_dir().join("profile.json")
+}
+
+pub fn user_settings_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .or_else(|| std::env::var_os("APPDATA"))
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join(".rawsuite-starstacker");
-    data_dir.join("profile.json")
+        .join(".rawsuite-starstacker")
+}
+
+pub fn open_user_debug_log() -> Result<BufWriter<fs::File>> {
+    let path = user_settings_dir().join("debug.log");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Creating debug log directory {}", parent.display()))?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("Opening debug log {}", path.display()))?;
+    Ok(BufWriter::new(file))
 }
 
 pub fn load_user_profile() -> (UserProfile, Option<String>) {

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use image::{GrayImage, Luma, Rgb, RgbImage, imageops};
 use imageproc::corners::corners_fast9;
 use rustfft::{FftPlanner, num_complex::Complex32};
@@ -24,6 +26,9 @@ struct Feature {
     y: f32,
     descriptor: [u64; 4],
 }
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MotionFeatures(Vec<Feature>);
 
 pub fn phase_correlation(
     reference: &GrayImage,
@@ -187,6 +192,43 @@ pub fn estimate_ground_motion(
     max_rotation_degrees: f32,
     enable_shear: bool,
 ) -> RelativeMotion {
+    estimate_ground_motion_inner(reference, current, max_rotation_degrees, enable_shear, None)
+}
+
+pub(crate) fn detect_ground_features(image: &GrayImage) -> MotionFeatures {
+    let (width, height) = image.dimensions();
+    if width < 16 || height < 16 {
+        return MotionFeatures::default();
+    }
+    let y_cut = (height as f32 * 0.6) as u32;
+    let ground = imageops::crop_imm(image, 0, y_cut, width, height - y_cut).to_image();
+    MotionFeatures(detect_features(&ground))
+}
+
+pub(crate) fn estimate_ground_motion_with_features(
+    reference: &GrayImage,
+    current: &GrayImage,
+    max_rotation_degrees: f32,
+    enable_shear: bool,
+    reference_features: &MotionFeatures,
+    current_features: &MotionFeatures,
+) -> RelativeMotion {
+    estimate_ground_motion_inner(
+        reference,
+        current,
+        max_rotation_degrees,
+        enable_shear,
+        Some((reference_features, current_features)),
+    )
+}
+
+fn estimate_ground_motion_inner(
+    reference: &GrayImage,
+    current: &GrayImage,
+    max_rotation_degrees: f32,
+    enable_shear: bool,
+    features: Option<(&MotionFeatures, &MotionFeatures)>,
+) -> RelativeMotion {
     let (width, height) = reference.dimensions();
     if current.dimensions() != (width, height) || width < 16 || height < 16 {
         return RelativeMotion::default();
@@ -217,7 +259,7 @@ pub fn estimate_ground_motion(
     }
 
     let angle = if max_rotation_degrees > 0.0 {
-        estimate_rotation(&ref_ground, &curr_ground, max_rotation_degrees)
+        estimate_rotation(&ref_ground, &curr_ground, max_rotation_degrees, features)
     } else {
         0.0
     };
@@ -390,9 +432,21 @@ pub fn median_filter_motion(motions: &[RelativeMotion]) -> Vec<RelativeMotion> {
     filtered
 }
 
-fn estimate_rotation(reference: &GrayImage, current: &GrayImage, max_degrees: f32) -> f32 {
-    let ref_features = detect_features(reference);
-    let curr_features = detect_features(current);
+fn estimate_rotation(
+    reference: &GrayImage,
+    current: &GrayImage,
+    max_degrees: f32,
+    features: Option<(&MotionFeatures, &MotionFeatures)>,
+) -> f32 {
+    let local_reference;
+    let local_current;
+    let (ref_features, curr_features) = if let Some((reference, current)) = features {
+        (&reference.0, &current.0)
+    } else {
+        local_reference = detect_features(reference);
+        local_current = detect_features(current);
+        (&local_reference, &local_current)
+    };
     if ref_features.len() < 10 || curr_features.len() < 10 {
         return 0.0;
     }
@@ -405,28 +459,50 @@ fn estimate_rotation(reference: &GrayImage, current: &GrayImage, max_degrees: f3
 }
 
 fn detect_features(image: &GrayImage) -> Vec<Feature> {
+    const DESCRIPTOR_BORDER: u32 = 22;
     let (width, height) = image.dimensions();
     if width < 40 || height < 40 {
         return Vec::new();
     }
     let mut corners = corners_fast9(image, 20);
     corners.retain(|corner| {
-        corner.x >= 16 && corner.y >= 16 && corner.x + 16 < width && corner.y + 16 < height
+        corner.x >= DESCRIPTOR_BORDER
+            && corner.y >= DESCRIPTOR_BORDER
+            && corner.x + DESCRIPTOR_BORDER < width
+            && corner.y + DESCRIPTOR_BORDER < height
     });
     corners.sort_by(|left, right| right.score.total_cmp(&left.score));
 
-    let mut selected: Vec<(u32, u32)> = Vec::with_capacity(1000);
+    const MIN_FEATURE_DISTANCE: u32 = 6;
+    let mut selected_cells: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
     let mut features = Vec::with_capacity(1000);
     for corner in corners {
-        if selected.iter().any(|&(x, y)| {
-            let dx = x as i32 - corner.x as i32;
-            let dy = y as i32 - corner.y as i32;
-            dx * dx + dy * dy < 36
-        }) {
+        let cell = (
+            corner.x / MIN_FEATURE_DISTANCE,
+            corner.y / MIN_FEATURE_DISTANCE,
+        );
+        let nearby = (cell.0.saturating_sub(1)..=cell.0.saturating_add(1)).any(|cell_x| {
+            (cell.1.saturating_sub(1)..=cell.1.saturating_add(1)).any(|cell_y| {
+                selected_cells
+                    .get(&(cell_x, cell_y))
+                    .map(|points| {
+                        points.iter().any(|&(x, y)| {
+                            let dx = x as i32 - corner.x as i32;
+                            let dy = y as i32 - corner.y as i32;
+                            dx * dx + dy * dy < (MIN_FEATURE_DISTANCE * MIN_FEATURE_DISTANCE) as i32
+                        })
+                    })
+                    .unwrap_or(false)
+            })
+        });
+        if nearby {
             continue;
         }
         let descriptor = brief_descriptor(image, corner.x, corner.y);
-        selected.push((corner.x, corner.y));
+        selected_cells
+            .entry(cell)
+            .or_default()
+            .push((corner.x, corner.y));
         features.push(Feature {
             x: corner.x as f32,
             y: corner.y as f32,
@@ -852,6 +928,29 @@ mod tests {
         assert!((dx - 5.0).abs() < 0.1, "dx={dx}");
         assert!((dy + 3.0).abs() < 0.1, "dy={dy}");
         assert!(response > 0.1);
+    }
+
+    #[test]
+    fn cached_rotation_features_preserve_ground_motion_estimates() {
+        let reference = pattern(180, 120);
+        let current = cyclic_shift(&reference, 3, -2);
+        let reference_features = detect_ground_features(&reference);
+        let current_features = detect_ground_features(&current);
+
+        let expected = estimate_ground_motion(&reference, &current, 5.0, false);
+        let actual = estimate_ground_motion_with_features(
+            &reference,
+            &current,
+            5.0,
+            false,
+            &reference_features,
+            &current_features,
+        );
+
+        assert!((actual.x - expected.x).abs() < f32::EPSILON);
+        assert!((actual.y - expected.y).abs() < f32::EPSILON);
+        assert!((actual.angle - expected.angle).abs() < f32::EPSILON);
+        assert!((actual.shear - expected.shear).abs() < f32::EPSILON);
     }
 
     #[test]

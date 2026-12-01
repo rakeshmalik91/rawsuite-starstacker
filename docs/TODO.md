@@ -9,11 +9,11 @@
 
 ### 30-11-2026
 
-- [ ] stuck at analysing jitter 1/120 images. test folder S:\2025-09-19 - Iceland\Time Lapse\2025-09-27 - Hali Country TL2
-- [ ] create debug logs in user setting folder
-- [ ] switch to phase 2 or phase 3 tabs wwhen they start (only if enabled). hide these tabs unless enabled
-- [ ] alwways start the app at preview tab
-- [ ] show progress for loading data instead of black screen
+- [x] stuck at analysing jitter 1/120 images. test folder S:\2025-09-19 - Iceland\Time Lapse\2025-09-27 - Hali Country TL2
+- [x] create debug logs in user setting folder
+- [x] switch to phase 2 or phase 3 tabs wwhen they start (only if enabled). hide these tabs unless enabled
+- [x] alwways start the app at preview tab
+- [x] show progress for loading data instead of black screen
 
 ### 28-11-2026
 
