@@ -1,0 +1,46 @@
+[package]
+name = "rawsuite-starstacker"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "RawSuite - StarStacker: native RAW star-trail stacking"
+default-run = "rawsuite-starstacker"
+
+[[bin]]
+name = "rawsuite-starstacker"
+path = "src/main.rs"
+
+[[bin]]
+name = "rawsuite-starstacker-cli"
+path = "src/bin/cli.rs"
+
+[dependencies]
+anyhow = "1.0"
+bytes = "1.10"
+chrono = "0.4"
+clap = { version = "4.6", features = ["derive"] }
+crossbeam-channel = "0.5"
+eframe = { version = "0.37", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "system_fonts",
+    "wgpu",
+] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "tiff"] }
+imageproc = { version = "0.27", default-features = false, features = ["rayon"] }
+kamadak-exif = "0.6.2"
+mp4 = "0.14"
+openh264 = "0.9.10"
+open = "5.3"
+rawler = "0.8.0"
+rayon = "1.12"
+rfd = "0.18"
+rustfft = "6.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

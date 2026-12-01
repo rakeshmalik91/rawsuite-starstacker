@@ -1,5 +1,6 @@
 __pycache__/
 *.html
+/target/
 
 **/*.db
 **/*_log.txt
