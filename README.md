@@ -27,6 +27,8 @@ cargo build --release
 
 The desktop executable is `target/release/rawsuite-starstacker` (or `rawsuite-starstacker.exe` on Windows). The separate `rawsuite-starstacker-cli` executable provides terminal output for command-line processing. On Windows, launching the desktop executable does not open a console; its icon is embedded in the executable and used by the window and taskbar.
 
+For creating packaged `.zip` releases and publishing to GitHub Releases, see [docs/releasing.md](docs/releasing.md).
+
 ## Desktop app
 
 Run the desktop app without arguments, or pass a folder to load it at startup. The startup splash can be skipped with `--no-splash`:
