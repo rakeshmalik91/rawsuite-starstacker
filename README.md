@@ -49,9 +49,11 @@ The app starts on the Preview tab and shows progress while folders are scanned a
 
 ### Screenshots
 
-![StarStacker screenshot 1](assets/screenshots/ss1.jpg)
-![StarStacker screenshot 2](assets/screenshots/ss2.jpg)
-![StarStacker screenshot 3](assets/screenshots/ss3.jpg)
+<p align="left">
+  <img src="assets/screenshots/ss1.jpg" width="32%" alt="StarStacker screenshot 1" />
+  <img src="assets/screenshots/ss2.jpg" width="32%" alt="StarStacker screenshot 2" />
+  <img src="assets/screenshots/ss3.jpg" width="32%" alt="StarStacker screenshot 3" />
+</p>
 
 ## Command line
 
