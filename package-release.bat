@@ -17,11 +17,14 @@ if errorlevel 1 (
 )
 
 set "SKIP_BUILD=0"
+set "NO_PUBLISH=0"
 set "REL_VER="
 :parse_args
 if "%~1"=="" goto args_done
 if /I "%~1"=="--skip-build" (
     set "SKIP_BUILD=1"
+) else if /I "%~1"=="--no-publish" (
+    set "NO_PUBLISH=1"
 ) else if not defined REL_VER (
     set "REL_VER=%~1"
 )
@@ -42,6 +45,7 @@ if "%SKIP_BUILD%"=="0" (
 
 set "PKG_REPO=%REPO_DIR%"
 set "PKG_VER=%REL_VER%"
+set "PKG_NO_PUBLISH=%NO_PUBLISH%"
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
     "$ErrorActionPreference = 'Stop';" ^
     "$repo = $env:PKG_REPO;" ^
@@ -54,6 +58,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
     "$stage = Join-Path $dist 'stage_starstacker';" ^
     "$zipName = 'rawsuite-starstacker-v' + $ver + '-win64.zip';" ^
     "$zipPath = Join-Path $dist $zipName;" ^
+    "$checksumPath = Join-Path $dist 'checksums.txt';" ^
     "if (Test-Path $stage) { Remove-Item $stage -Recurse -Force };" ^
     "if (Test-Path $zipPath) { Remove-Item $zipPath -Force };" ^
     "New-Item -ItemType Directory -Force -Path $stage | Out-Null;" ^
@@ -69,10 +74,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
     "[System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false);" ^
     "Remove-Item $stage -Recurse -Force;" ^
     "$hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower();" ^
-    "Set-Content -Path (Join-Path $dist 'checksums.txt') -Value ($hash + '  ' + $zipName);" ^
+    "Set-Content -Path $checksumPath -Value ($hash + '  ' + $zipName);" ^
     "$mb = [math]::Round((Get-Item $zipPath).Length / 1MB, 2);" ^
     "Write-Host ('Packaged: ' + $zipPath + ' (' + $mb + ' MB)');" ^
-    "Write-Host ('SHA256:   ' + $hash)"
+    "Write-Host ('SHA256:   ' + $hash);" ^
+    "if ($env:PKG_NO_PUBLISH -ne '1') {" ^
+    "  $gh = Get-Command gh -ErrorAction SilentlyContinue;" ^
+    "  if (-not $gh) { throw 'GitHub CLI (gh) not found in PATH.' };" ^
+    "  $title = 'rawsuite-starstacker-' + $ver;" ^
+    "  Write-Host ('Tagging and pushing ' + $ver + '...');" ^
+    "  $ErrorActionPreference = 'Continue';" ^
+    "  git -C $repo tag -f $ver; if ($LASTEXITCODE -ne 0) { throw 'git tag failed' };" ^
+    "  git -C $repo push origin main; if ($LASTEXITCODE -ne 0) { throw 'git push origin main failed' };" ^
+    "  git -C $repo push -f origin $ver; if ($LASTEXITCODE -ne 0) { throw 'git push tag failed' };" ^
+    "  $null = gh release view $ver --repo rakeshmalik91/rawsuite-starstacker 2>$null;" ^
+    "  if ($LASTEXITCODE -eq 0) {" ^
+    "    gh release upload $ver $zipPath $checksumPath --repo rakeshmalik91/rawsuite-starstacker --clobber; if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' };" ^
+    "    gh release edit $ver --repo rakeshmalik91/rawsuite-starstacker --title $title; if ($LASTEXITCODE -ne 0) { throw 'gh release edit failed' };" ^
+    "  } else {" ^
+    "    gh release create $ver --repo rakeshmalik91/rawsuite-starstacker --title $title --generate-notes $zipPath $checksumPath; if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' };" ^
+    "  }" ^
+    "  Write-Host ('Published release: ' + $title + ' (' + $ver + ')');" ^
+    "}"
 
 if errorlevel 1 (
     echo [ERROR] Packaging failed.

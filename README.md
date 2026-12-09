@@ -29,6 +29,13 @@ The desktop executable is `target/release/rawsuite-starstacker` (or `rawsuite-st
 
 For creating packaged `.zip` releases and publishing to GitHub Releases, see [docs/releasing.md](docs/releasing.md).
 
+## Documentation
+
+- **Quick Start User Guide:** [docs/quick-start.md](docs/quick-start.md)
+- **User Guide:** [docs/user-guide.md](docs/user-guide.md)
+- **Implementation Notes:** [docs/implementation.md](docs/implementation.md)
+- **Packaging & GitHub Releases:** [docs/releasing.md](docs/releasing.md)
+
 ## Desktop app
 
 Run the desktop app without arguments, or pass a folder to load it at startup. The startup splash can be skipped with `--no-splash`:

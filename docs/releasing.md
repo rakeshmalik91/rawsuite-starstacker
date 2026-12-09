@@ -63,7 +63,7 @@ gh release create 2026.12.07 `
 ```
 
 > [!NOTE]
-> Release tags/versions use `YYYY.MM.DD` and release titles use `<app-name>YYYY.MM.DD`.
+> Release tags/versions use `YYYY.MM.DD` and release titles use `<app-name>-YYYY.MM.DD`.
 
 ### Option B: GitHub Web UI
 
