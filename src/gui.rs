@@ -1225,7 +1225,7 @@ impl StarTrailApp {
                                     )
                                     .clicked()
                                 {
-                                    self.start_update_check();
+                                    self.start_update_check(Some(ui.ctx().clone()));
                                 }
                                 if self.update_available.is_some()
                                     && ui
@@ -1235,7 +1235,7 @@ impl StarTrailApp {
                                         )
                                         .clicked()
                                 {
-                                    self.start_update_download();
+                                    self.start_update_download(Some(ui.ctx().clone()));
                                 }
                             });
                             if !self.update_status.is_empty() {
@@ -1931,7 +1931,7 @@ impl StarTrailApp {
 }
 
 impl StarTrailApp {
-    fn start_update_check(&mut self) {
+    fn start_update_check(&mut self, repaint: Option<egui::Context>) {
         let (tx, rx) = unbounded();
         self.update_rx = Some(rx);
         self.update_busy = true;
@@ -1939,10 +1939,10 @@ impl StarTrailApp {
         self.update_status = "Checking for updates...".to_string();
         self.profile.last_update_check_unix = updater::now_unix();
         self.profile_dirty = true;
-        updater::spawn_check(tx);
+        updater::spawn_check(tx, repaint);
     }
 
-    fn start_update_download(&mut self) {
+    fn start_update_download(&mut self, repaint: Option<egui::Context>) {
         let Some(release) = self.update_available.clone() else {
             return;
         };
@@ -1961,7 +1961,7 @@ impl StarTrailApp {
         self.update_rx = Some(rx);
         self.update_busy = true;
         self.update_status = format!("Downloading {file_name}...");
-        updater::spawn_download_with_progress(tx, url, file_name);
+        updater::spawn_download_with_progress(tx, url, file_name, repaint);
     }
 
     fn poll_update_events(&mut self, context: &egui::Context) {
@@ -1971,7 +1971,7 @@ impl StarTrailApp {
             if self.profile.auto_check_updates
                 && now.saturating_sub(self.profile.last_update_check_unix) >= 86_400
             {
-                self.start_update_check();
+                self.start_update_check(Some(context.clone()));
             }
         }
         let events: Vec<updater::UpdateEvent> = match &self.update_rx {
@@ -2159,7 +2159,7 @@ impl eframe::App for StarTrailApp {
                         );
                         ui.add_space(10.0);
                         ui.label(
-                            RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                            RichText::new(format!("Version {}", updater::current_version()))
                                 .size(11.0)
                                 .weak(),
                         );

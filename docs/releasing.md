@@ -50,7 +50,7 @@ Outputs are written to `target\release\dist\`:
 
 When WiX Toolset v3 (`light.exe`) is found — via `%WIX%\bin`, `%LOCALAPPDATA%\WiX\v3.14\bin`, `C:\Program Files (x86)\WiX Toolset v3.14\bin`, or `PATH` — the script also builds `rawsuite-starstacker-v<version>-win64.msi` from [`installer/rawsuite-starstacker.wxs`](../installer/rawsuite-starstacker.wxs) and attaches it to the GitHub release. Pass `--no-msi` to skip the MSI build. If WiX is not found, the script downloads the portable WiX v3.14 binaries from GitHub into `%LOCALAPPDATA%\RawSuite\tools\wix314` (one-time) and uses them; only if that also fails does it warn and continue with the zip only.
 
-The MSI is a per-user install (no elevation) into `%LOCALAPPDATA%\RawSuiteStarStacker` with a Start Menu shortcut. Its feature tree lets the user choose **File type associations** and **Explorer context menu** features; both can be re-toggled later in the app's Settings panel. Date versions map to MSI ProductVersions as `(year-2000).month.day` (MSI major versions must be < 256); the full version string is recorded in the `InstallVersion` registry value the in-app updater reads. Update checks use the unauthenticated GitHub API when the repo is public and fall back to the authenticated GitHub CLI (`gh auth login`) for private repos.
+The MSI is a per-user install (no elevation) into `%LOCALAPPDATA%\RawSuiteStarStacker` with a Start Menu shortcut and an optional **Desktop shortcut** feature. Date versions map to MSI ProductVersions as `(year-2000).month.day` (MSI major versions must be < 256); the full version string is recorded in the `InstallVersion` registry value the in-app updater reads. Update checks use the unauthenticated GitHub API when the repo is public and fall back to the authenticated GitHub CLI (`gh auth login`) for private repos.
 
 ### Signing the MSI
 
@@ -75,9 +75,10 @@ Push `main` and publish the release:
 git push origin main
 gh release create 2026.12.07 `
   --repo rakeshmalik91/rawsuite-starstacker `
-  --title "rawsuite-starstacker2026.12.07" `
+  --title "rawsuite-starstacker-2026.12.07" `
   --generate-notes `
   target\release\dist\rawsuite-starstacker-v2026.12.07-win64.zip `
+  target\release\dist\rawsuite-starstacker-v2026.12.07-win64.msi `
   target\release\dist\checksums.txt
 ```
 
@@ -87,4 +88,4 @@ gh release create 2026.12.07 `
 ### Option B: GitHub Web UI
 
 1. Push your branch and tag (`git tag 2026.12.07; git push origin main 2026.12.07`).
-2. Open **Releases → Draft a new release** on GitHub, select the `2026.12.07` tag, set title `rawsuite-starstacker2026.12.07`, attach `rawsuite-starstacker-v2026.12.07-win64.zip` and `checksums.txt`, and publish.
+2. Open **Releases → Draft a new release** on GitHub, select the `2026.12.07` tag, set title `rawsuite-starstacker-2026.12.07`, attach `rawsuite-starstacker-v2026.12.07-win64.zip`, `rawsuite-starstacker-v2026.12.07-win64.msi`, and `checksums.txt`, and publish.

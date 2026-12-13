@@ -167,9 +167,23 @@ struct GhAsset {
     browser_download_url: String,
 }
 
-pub fn spawn_check(tx: Sender<UpdateEvent>) {
+fn hidden_command(program: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+pub fn spawn_check(tx: Sender<UpdateEvent>, repaint: Option<eframe::egui::Context>) {
     std::thread::spawn(move || {
         let _ = tx.send(UpdateEvent::Checking);
+        if let Some(ctx) = &repaint {
+            ctx.request_repaint();
+        }
         match fetch_latest() {
             Ok(release) => {
                 if is_newer(&release.version, &current_version()) {
@@ -181,6 +195,9 @@ pub fn spawn_check(tx: Sender<UpdateEvent>) {
             Err(error) => {
                 let _ = tx.send(UpdateEvent::Failed(error));
             }
+        }
+        if let Some(ctx) = &repaint {
+            ctx.request_repaint();
         }
     });
 }
@@ -213,7 +230,7 @@ fn fetch_latest_via_api() -> Result<ReleaseInfo, String> {
 /// Fallback for private repositories: ask the GitHub CLI (already
 /// authenticated via `gh auth login`) for the same releases JSON.
 fn fetch_latest_via_gh() -> Result<ReleaseInfo, String> {
-    let output = std::process::Command::new("gh")
+    let output = hidden_command("gh")
         .args(["api", &format!("repos/{GITHUB_REPO}/releases?per_page=5")])
         .output()
         .map_err(|error| format!("could not run `gh`: {error}"))?;
@@ -263,9 +280,11 @@ pub fn spawn_download_with_progress(
     tx: Sender<UpdateEvent>,
     url: String,
     file_name: String,
+    repaint: Option<eframe::egui::Context>,
 ) {
     std::thread::spawn(move || {
         let dest = std::env::temp_dir().join(&file_name);
+        let part = std::env::temp_dir().join(format!("{file_name}.part"));
         let agent = ureq::AgentBuilder::new()
             .timeout_read(std::time::Duration::from_secs(60))
             .build();
@@ -280,8 +299,8 @@ pub fn spawn_download_with_progress(
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(0);
             let mut reader = response.into_reader();
-            let mut file = std::fs::File::create(&dest)
-                .map_err(|error| format!("Could not create {}: {error}", dest.display()))?;
+            let mut file = std::fs::File::create(&part)
+                .map_err(|error| format!("Could not create {}: {error}", part.display()))?;
             let mut buffer = [0u8; 64 * 1024];
             let mut downloaded: u64 = 0;
             loop {
@@ -295,14 +314,32 @@ pub fn spawn_download_with_progress(
                     .map_err(|error| format!("Could not write download: {error}"))?;
                 downloaded += read as u64;
                 let _ = tx.send(UpdateEvent::DownloadProgress(downloaded, total));
+                if let Some(ctx) = &repaint {
+                    ctx.request_repaint();
+                }
             }
+            drop(file);
+            if total > 0 && downloaded != total {
+                let _ = std::fs::remove_file(&part);
+                return Err(format!(
+                    "Incomplete download ({downloaded} of {total} bytes)."
+                ));
+            }
+            if dest.exists() {
+                let _ = std::fs::remove_file(&dest);
+            }
+            std::fs::rename(&part, &dest)
+                .map_err(|error| format!("Could not finalize {}: {error}", dest.display()))?;
             Ok(())
         })();
         let result = match result {
             Ok(()) => Ok(()),
-            Err(error) => download_via_gh(&url, &dest).map_err(|gh_error| {
-                format!("{error} (GitHub CLI fallback download also failed: {gh_error})")
-            }),
+            Err(error) => {
+                let _ = std::fs::remove_file(&part);
+                download_via_gh(&url, &dest).map_err(|gh_error| {
+                    format!("{error} (GitHub CLI fallback download also failed: {gh_error})")
+                })
+            }
         };
         match result {
             Ok(()) => {
@@ -311,6 +348,9 @@ pub fn spawn_download_with_progress(
             Err(error) => {
                 let _ = tx.send(UpdateEvent::Failed(error));
             }
+        }
+        if let Some(ctx) = &repaint {
+            ctx.request_repaint();
         }
     });
 }
@@ -330,7 +370,7 @@ fn download_via_gh(url: &str, dest: &Path) -> Result<(), String> {
         .parent()
         .map(|parent| parent.to_path_buf())
         .unwrap_or_else(std::env::temp_dir);
-    let status = std::process::Command::new("gh")
+    let status = hidden_command("gh")
         .args([
             "release",
             "download",
@@ -341,6 +381,7 @@ fn download_via_gh(url: &str, dest: &Path) -> Result<(), String> {
             name,
             "--dir",
             &dir.to_string_lossy(),
+            "--clobber",
         ])
         .status()
         .map_err(|error| format!("could not run `gh`: {error}"))?;

@@ -88,29 +88,37 @@ if ($env:RAWSUITE_SIGN_PFX) {
     }
 } else {
     $cert = $null
+    $isLocalMachine = $false
     if ($env:RAWSUITE_SIGN_THUMBPRINT) {
         $cert = Get-Item "Cert:\CurrentUser\My\$env:RAWSUITE_SIGN_THUMBPRINT" -ErrorAction SilentlyContinue
         if (-not $cert) {
             $cert = Get-Item "Cert:\LocalMachine\My\$env:RAWSUITE_SIGN_THUMBPRINT" -ErrorAction SilentlyContinue
+            if ($cert) { $isLocalMachine = $true }
         }
-    }
-    if (-not $cert) {
+        if (-not $cert) {
+            Fail "sign-msi: certificate with thumbprint '$env:RAWSUITE_SIGN_THUMBPRINT' not found in CurrentUser\My or LocalMachine\My."
+        }
+    } else {
+        $now = Get-Date
         $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert -ErrorAction SilentlyContinue |
-            Where-Object { $_.Subject -match 'RawSuite' } |
+            Where-Object { $_.Subject -match 'RawSuite' -and $_.HasPrivateKey -and $_.NotAfter -gt $now } |
             Select-Object -First 1
-    }
-    if (-not $cert) {
-        try {
-            $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=RawSuite' `
-                -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddYears(10) `
-                -KeyExportPolicy Exportable
-            Write-Host 'sign-msi: created self-signed CN=RawSuite certificate in CurrentUser\My.'
-        } catch {
-            Fail "sign-msi: could not create signing certificate: $($_.Exception.Message)"
+        if (-not $cert) {
+            try {
+                $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=RawSuite' `
+                    -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddYears(10) `
+                    -KeyExportPolicy Exportable
+                Write-Host 'sign-msi: created self-signed CN=RawSuite certificate in CurrentUser\My.'
+            } catch {
+                Fail "sign-msi: could not create signing certificate: $($_.Exception.Message)"
+            }
         }
     }
     if (-not $cert) {
         Fail 'sign-msi: no signing certificate available.'
+    }
+    if ($isLocalMachine) {
+        $signArgs += '/sm'
     }
     $signArgs += @('/sha1', $cert.Thumbprint)
 }

@@ -1,16 +1,19 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   RawSuite - StarStacker installer (WiX v3). Built by package-release.bat via candle/light.exe.
-  Per-user install (no elevation). Registry integration is feature-scoped so it can be
-  toggled in the installer UI (and again later from the app settings).
+  Per-user install (no elevation). Desktop shortcut is feature-scoped so it can be
+  toggled in the installer UI.
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product Id="*" Name="RawSuite - StarStacker" Language="1033" Version="$(var.ProductVersion)" Manufacturer="RawSuite" UpgradeCode="{4CA8D3EF-3355-43B0-949D-85DEF28721EF}">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" Platform="x64" Description="RawSuite - StarStacker" Comments="RawSuite - StarStacker installer" />
-    <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of RawSuite - StarStacker is already installed." />
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of RawSuite - StarStacker is already installed." />
     <MediaTemplate EmbedCab="yes" />
-    <!-- MsiNTSystemVersion, not VersionNT64: WiX v3 caps VersionNT64 at 603 (Win 8.1) in the package summary, so a >= 1000 check wrongly blocks Windows 10/11. ICE03 is suppressed in package-release.bat because its parser rejects formatted-version comparisons. -->
-    <Condition Message="This installer requires Windows 10 or later.">Installed OR (MsiNTSystemVersion &gt;= 10.0)</Condition>
+    <!-- CurrentMajorVersionNumber exists on Windows 10+ (VersionNT64 caps at 603 under msiexec.exe). -->
+    <Property Id="WIN10_OR_LATER">
+      <RegistrySearch Id="WinMajorVer" Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion" Name="CurrentMajorVersionNumber" Type="raw" />
+    </Property>
+    <Condition Message="This installer requires Windows 10 or later.">Installed OR WIN10_OR_LATER</Condition>
 
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="DesktopFolder" Name="Desktop" />
@@ -38,7 +41,9 @@
         </File>
         <RegistryValue Root="HKCU" Key="Software\RawSuiteStarStacker" Name="InstallVersion" Type="string" Value="$(var.ReleaseVersion)" KeyPath="yes" />
         <RemoveFile Id="RemoveApplicationFolder" Directory="APPLICATIONFOLDER" Name="*" On="uninstall" />
+        <RemoveFolder Id="RemoveApplicationFolderDir" Directory="APPLICATIONFOLDER" On="uninstall" />
         <RemoveFile Id="RemoveProgramMenuDir" Directory="ProgramMenuDir" Name="*" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramMenuDirFolder" Directory="ProgramMenuDir" On="uninstall" />
       </Component>
       <Component Id="CliExecutable" Guid="{26A2FDD8-EFF1-44BB-BFC2-FF7D772C23ED}" Win64="yes">
         <RegistryValue Root="HKCU" Key="Software\RawSuiteStarStacker" Name="CliInstalled" Type="string" Value="1" KeyPath="yes" />
