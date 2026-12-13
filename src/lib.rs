@@ -4,6 +4,7 @@ pub mod image_io;
 pub mod motion;
 pub mod profile;
 pub mod stacker;
+pub mod updater;
 
 use std::path::PathBuf;
 

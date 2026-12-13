@@ -23,6 +23,7 @@ use crate::{
     profile::{UserProfile, load_user_profile, open_user_debug_log, save_user_profile},
     resolve_output_path_variables,
     stacker::run_stack,
+    updater,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -156,6 +157,7 @@ pub struct StarTrailApp {
     thumbnail_generation: Arc<AtomicU64>,
     input_preview: Option<TextureHandle>,
     input_preview_source: Option<RgbImage>,
+    preview_pending: bool,
     stack_preview: Option<TextureHandle>,
     active_tab: AppTab,
     section_open_states: BTreeMap<String, bool>,
@@ -205,6 +207,11 @@ pub struct StarTrailApp {
     settings_history: Vec<SettingsHistoryItem>,
     pending_settings_history: Option<PendingSettingsHistory>,
     observed_settings: Option<ProcessingSettings>,
+    update_check_started: bool,
+    update_busy: bool,
+    update_rx: Option<Receiver<updater::UpdateEvent>>,
+    update_status: String,
+    update_available: Option<updater::ReleaseInfo>,
 }
 
 impl StarTrailApp {
@@ -283,6 +290,7 @@ impl StarTrailApp {
             thumbnail_generation,
             input_preview: None,
             input_preview_source: None,
+            preview_pending: false,
             stack_preview: None,
             active_tab: AppTab::Preview,
             section_open_states: profile.section_open_states.clone(),
@@ -332,12 +340,20 @@ impl StarTrailApp {
             settings_history: Vec::new(),
             pending_settings_history: None,
             observed_settings: None,
+            update_check_started: false,
+            update_busy: false,
+            update_rx: None,
+            update_status: String::new(),
+            update_available: None,
         };
         app.observed_settings = Some(app.processing_settings());
         if let Some(folder) = startup_folder {
             if folder.is_dir() {
                 app.load_directory(&folder);
             } else {
+                app.selected_file = None;
+                app.input_preview_source = None;
+                app.preview_pending = false;
                 app.set_status(
                     format!(
                         "Could not open folder: {} is not a directory.",
@@ -468,6 +484,7 @@ impl StarTrailApp {
         self.selected_file = None;
         self.input_preview = None;
         self.input_preview_source = None;
+        self.preview_pending = false;
         self.stack_preview = None;
         self.result = None;
         self.brightness = None;
@@ -740,6 +757,7 @@ impl StarTrailApp {
     fn request_preview(&mut self, path: PathBuf) {
         self.input_preview = None;
         self.input_preview_source = None;
+        self.preview_pending = true;
         let sender = self.sender.clone();
         thread::spawn(move || {
             let image = decode_thumbnail(&path, 1600).map_err(|error| format!("{error:#}"));
@@ -912,6 +930,7 @@ impl StarTrailApp {
             match message {
                 UiMessage::InputPreview(path, image) => {
                     if self.selected_file.as_ref() == Some(&path) {
+                        self.preview_pending = false;
                         match image {
                             Ok(image) => {
                                 self.input_preview_source = Some(image);
@@ -1177,6 +1196,57 @@ impl StarTrailApp {
                         });
                         ui.label(
                             "Reset keeps paths, the selected image, and window layout.",
+                        );
+
+                        let integration_open = self.section_is_open("integration");
+                        let integration_header = egui::CollapsingHeader::new(
+                            "Software Updates",
+                        )
+                        .id_salt(("starstacker-section", "integration"))
+                        .default_open(integration_open)
+                        .show(ui, |ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.profile.auto_check_updates,
+                                    "Automatically check for updates at startup",
+                                )
+                                .on_hover_text(
+                                    "Checks GitHub Releases at most once a day and notifies you when a newer version is available. Downloads only happen when you click below.",
+                                )
+                                .changed()
+                            {
+                                self.profile_dirty = true;
+                            }
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !self.update_busy,
+                                        egui::Button::new("Check for updates now"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.start_update_check();
+                                }
+                                if self.update_available.is_some()
+                                    && ui
+                                        .add_enabled(
+                                            !self.update_busy,
+                                            egui::Button::new("Download & install update"),
+                                        )
+                                        .clicked()
+                                {
+                                    self.start_update_download();
+                                }
+                            });
+                            if !self.update_status.is_empty() {
+                                ui.label(RichText::new(&self.update_status).weak());
+                            }
+                        });
+                        self.sync_section_open_state(
+                            &context,
+                            integration_header.header_response.id,
+                            "integration",
+                            integration_open,
                         );
 
                         let output_open = self.section_is_open("output");
@@ -1588,7 +1658,7 @@ impl StarTrailApp {
                 if let Some(texture) = preview {
                     let size = fit_texture(texture, ui.available_size());
                     ui.add(egui::Image::new((texture.id(), size)).fit_to_exact_size(size));
-                } else if self.selected_file.is_some() {
+                } else if self.preview_pending {
                     ui.vertical_centered(|ui| {
                         ui.spinner();
                         ui.label("Loading frame preview…");
@@ -1860,6 +1930,136 @@ impl StarTrailApp {
     }
 }
 
+impl StarTrailApp {
+    fn start_update_check(&mut self) {
+        let (tx, rx) = unbounded();
+        self.update_rx = Some(rx);
+        self.update_busy = true;
+        self.update_available = None;
+        self.update_status = "Checking for updates...".to_string();
+        self.profile.last_update_check_unix = updater::now_unix();
+        self.profile_dirty = true;
+        updater::spawn_check(tx);
+    }
+
+    fn start_update_download(&mut self) {
+        let Some(release) = self.update_available.clone() else {
+            return;
+        };
+        let url = release.msi_url.clone().or_else(|| release.zip_url.clone());
+        let Some(url) = url else {
+            let _ = open::that(&release.page_url);
+            return;
+        };
+        let file_name = url
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("rawsuite-starstacker-update.msi")
+            .to_string();
+        let (tx, rx) = unbounded();
+        self.update_rx = Some(rx);
+        self.update_busy = true;
+        self.update_status = format!("Downloading {file_name}...");
+        updater::spawn_download_with_progress(tx, url, file_name);
+    }
+
+    fn poll_update_events(&mut self, context: &egui::Context) {
+        if !self.update_check_started {
+            self.update_check_started = true;
+            let now = updater::now_unix();
+            if self.profile.auto_check_updates
+                && now.saturating_sub(self.profile.last_update_check_unix) >= 86_400
+            {
+                self.start_update_check();
+            }
+        }
+        let events: Vec<updater::UpdateEvent> = match &self.update_rx {
+            Some(rx) => {
+                let mut drained = Vec::new();
+                while let Ok(event) = rx.try_recv() {
+                    drained.push(event);
+                }
+                drained
+            }
+            None => Vec::new(),
+        };
+        let received = !events.is_empty();
+        for event in events {
+            match event {
+                updater::UpdateEvent::Checking => {
+                    self.update_status = "Checking for updates...".to_string();
+                }
+                updater::UpdateEvent::Available(release) => {
+                    self.update_busy = false;
+                    self.update_status =
+                        format!("Update available: {} ({})", release.name, release.version);
+                    let message = self.update_status.clone();
+                    self.update_available = Some(release);
+                    self.set_status(message, false);
+                }
+                updater::UpdateEvent::UpToDate => {
+                    self.update_busy = false;
+                    self.update_status = format!(
+                        "You're up to date (version {}).",
+                        updater::current_version()
+                    );
+                }
+                updater::UpdateEvent::DownloadProgress(downloaded, total) => {
+                    self.update_status = if total > 0 {
+                        format!(
+                            "Downloading update... {:.1} / {:.1} MB",
+                            downloaded as f64 / 1_000_000.0,
+                            total as f64 / 1_000_000.0
+                        )
+                    } else {
+                        format!(
+                            "Downloading update... {:.1} MB",
+                            downloaded as f64 / 1_000_000.0
+                        )
+                    };
+                }
+                updater::UpdateEvent::Downloaded(path) => {
+                    self.update_busy = false;
+                    let is_msi = path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("msi"));
+                    if is_msi {
+                        match updater::launch_msi(&path) {
+                            Ok(()) => {
+                                self.update_status =
+                                    "Installer launched. Close RawSuite - StarStacker to complete the update."
+                                        .to_string();
+                                let message = self.update_status.clone();
+                                self.set_status(message, false);
+                            }
+                            Err(error) => {
+                                self.update_status = error.clone();
+                                self.set_status(error, true);
+                            }
+                        }
+                    } else {
+                        self.update_status =
+                            "Downloaded the portable zip; opening the release page...".to_string();
+                        if let Some(release) = &self.update_available {
+                            let _ = open::that(&release.page_url);
+                        }
+                    }
+                }
+                updater::UpdateEvent::Failed(error) => {
+                    self.update_busy = false;
+                    self.update_status = error.clone();
+                    self.set_status(error, true);
+                }
+            }
+        }
+        if received {
+            context.request_repaint();
+        }
+    }
+}
+
 impl eframe::App for StarTrailApp {
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let context = root_ui.ctx().clone();
@@ -1870,6 +2070,7 @@ impl eframe::App for StarTrailApp {
             }
         }
         self.poll_messages(&context);
+        self.poll_update_events(&context);
         if let Some(path) = context.input(|input| {
             input.raw.dropped_files.iter().find_map(|file| {
                 let path = file.path();
@@ -1951,7 +2152,7 @@ impl eframe::App for StarTrailApp {
                         ui.label(RichText::new("Rakesh Malik © 2026").strong().size(13.0));
                         ui.label(
                             RichText::new(
-                                "Co-authored by Gemini 4 Hydrogen & GitHub Copilot Fusion",
+                                "Co-authored by Gemini 4 Hydrogen, Meta Muse Ember 1.1 & GitHub Copilot Fusion",
                             )
                             .size(12.0)
                             .color(Color32::from_rgb(148, 163, 184)),

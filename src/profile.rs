@@ -53,6 +53,10 @@ pub struct UserProfile {
     pub video_width: usize,
     pub active_tab: usize,
     pub section_open_states: BTreeMap<String, bool>,
+    /// Automatically check GitHub Releases for a newer version at startup (throttled to once a day).
+    pub auto_check_updates: bool,
+    /// Unix timestamp (seconds) of the last update check, for throttling automatic checks.
+    pub last_update_check_unix: u64,
 }
 
 impl Default for UserProfile {
@@ -89,6 +93,8 @@ impl Default for UserProfile {
             video_width: 3840,
             active_tab: 0,
             section_open_states: BTreeMap::new(),
+            auto_check_updates: true,
+            last_update_check_unix: 0,
         }
     }
 }

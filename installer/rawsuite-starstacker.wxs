@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  RawSuite - StarStacker installer (WiX v3). Built by package-release.bat via candle/light.exe.
+  Per-user install (no elevation). Registry integration is feature-scoped so it can be
+  toggled in the installer UI (and again later from the app settings).
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="RawSuite - StarStacker" Language="1033" Version="$(var.ProductVersion)" Manufacturer="RawSuite" UpgradeCode="{4CA8D3EF-3355-43B0-949D-85DEF28721EF}">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" Platform="x64" Description="RawSuite - StarStacker" Comments="RawSuite - StarStacker installer" />
+    <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of RawSuite - StarStacker is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <!-- MsiNTSystemVersion, not VersionNT64: WiX v3 caps VersionNT64 at 603 (Win 8.1) in the package summary, so a >= 1000 check wrongly blocks Windows 10/11. ICE03 is suppressed in package-release.bat because its parser rejects formatted-version comparisons. -->
+    <Condition Message="This installer requires Windows 10 or later.">Installed OR (MsiNTSystemVersion &gt;= 10.0)</Condition>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="DesktopFolder" Name="Desktop" />
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="APPLICATIONFOLDER" Name="RawSuiteStarStacker">
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ProgramMenuDir" Name="RawSuiteStarStacker" />
+      </Directory>
+    </Directory>
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+
+    <Feature Id="MainProgram" Title="RawSuite - StarStacker" Level="1">
+      <ComponentGroupRef Id="MainComponents" />
+      <Feature Id="DesktopShortcut" Title="Desktop shortcut" Level="1">
+        <ComponentRef Id="DesktopShortcutIcon" />
+      </Feature>
+    </Feature>
+
+    <DirectoryRef Id="APPLICATIONFOLDER">
+      <Component Id="MainExecutable" Guid="{05E8CD5B-BB2C-43C5-B7D8-C97EF513CE32}" Win64="yes">
+        <File Id="StarExe" Name="rawsuite-starstacker.exe" Source="$(var.BinDir)\rawsuite-starstacker.exe" Checksum="yes">
+          <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuDir" Name="RawSuiteStarStacker" WorkingDirectory="APPLICATIONFOLDER" />
+        </File>
+        <RegistryValue Root="HKCU" Key="Software\RawSuiteStarStacker" Name="InstallVersion" Type="string" Value="$(var.ReleaseVersion)" KeyPath="yes" />
+        <RemoveFile Id="RemoveApplicationFolder" Directory="APPLICATIONFOLDER" Name="*" On="uninstall" />
+        <RemoveFile Id="RemoveProgramMenuDir" Directory="ProgramMenuDir" Name="*" On="uninstall" />
+      </Component>
+      <Component Id="CliExecutable" Guid="{26A2FDD8-EFF1-44BB-BFC2-FF7D772C23ED}" Win64="yes">
+        <RegistryValue Root="HKCU" Key="Software\RawSuiteStarStacker" Name="CliInstalled" Type="string" Value="1" KeyPath="yes" />
+        <File Id="StarCliExe" Name="rawsuite-starstacker-cli.exe" Source="$(var.BinDir)\rawsuite-starstacker-cli.exe" Checksum="yes" />
+      </Component>
+      <Component Id="DocsFiles" Guid="{04851985-D6D1-4367-945E-7249AE0AA5A1}" Win64="yes">
+        <RegistryValue Root="HKCU" Key="Software\RawSuiteStarStacker" Name="DocsInstalled" Type="string" Value="1" KeyPath="yes" />
+        <File Id="ReadmeFile" Name="README.md" Source="$(var.RepoDir)\README.md" Checksum="yes" />
+        <File Id="LicenseFile" Name="LICENSE" Source="$(var.RepoDir)\LICENSE" Checksum="yes" />
+      </Component>
+      <Component Id="DesktopShortcutIcon" Guid="{38EECEA4-14B1-4B31-8E9B-EC676B56B670}" Win64="yes">
+        <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="RawSuiteStarStacker" Target="[APPLICATIONFOLDER]rawsuite-starstacker.exe" WorkingDirectory="APPLICATIONFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\RawSuiteStarStacker" Name="DesktopShortcutInstalled" Type="string" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <ComponentGroup Id="MainComponents">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="CliExecutable" />
+      <ComponentRef Id="DocsFiles" />
+    </ComponentGroup>
+
+    <UIRef Id="WixUI_FeatureTree" />
+    <Property Id="WIXUI_INSTALLDIR" Value="APPLICATIONFOLDER" />
+  </Product>
+</Wix>
