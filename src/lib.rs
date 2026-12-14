@@ -89,6 +89,7 @@ pub struct ProgressEvent {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum StackEvent {
     Progress(ProgressEvent),
     Preview(image::RgbImage),

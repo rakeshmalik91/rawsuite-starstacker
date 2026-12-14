@@ -123,7 +123,6 @@ pub fn run_stack(
         }));
     }
 
-    let mut files = files;
     let mut brightness_analytics = None;
     if options.brightness_limit != BrightnessLimit::Disabled {
         emit_progress(
@@ -286,8 +285,7 @@ pub fn run_stack(
         }
         processed_frames += usize::from(stacked.is_some());
         next_index += 1;
-        if stacked.is_some() {
-            let current_stack = stacked.as_ref().unwrap();
+        if let Some(current_stack) = stacked.as_ref() {
             if let Some(path) = video_path.as_deref() {
                 match VideoRecorder::new(
                     path,
@@ -391,17 +389,17 @@ pub fn run_stack(
                     None => unreachable!(),
                 };
                 let video_error = recorder.write_frame(video_frame).err();
-                if let Some(error) = video_error {
-                    if let Some(recorder) = video.take() {
-                        match recorder.finish() {
-                            Ok(()) => warnings.push(format!(
-                                "Video export stopped after {processed_frames} frames: {error:#}. A partial video was saved to {}",
-                                video_path.as_deref().unwrap().display()
-                            )),
-                            Err(finalize_error) => warnings.push(format!(
-                                "Video export stopped after {processed_frames} frames: {error:#}. Could not finalize partial video: {finalize_error:#}"
-                            )),
-                        }
+                if let Some(error) = video_error
+                    && let Some(recorder) = video.take()
+                {
+                    match recorder.finish() {
+                        Ok(()) => warnings.push(format!(
+                            "Video export stopped after {processed_frames} frames: {error:#}. A partial video was saved to {}",
+                            video_path.as_deref().unwrap().display()
+                        )),
+                        Err(finalize_error) => warnings.push(format!(
+                            "Video export stopped after {processed_frames} frames: {error:#}. Could not finalize partial video: {finalize_error:#}"
+                        )),
                     }
                 }
             }
@@ -423,10 +421,10 @@ pub fn run_stack(
         }
     }
 
-    if let Some(recorder) = video.take() {
-        if let Err(error) = recorder.finish() {
-            warnings.push(format!("Could not finalize video output: {error:#}"));
-        }
+    if let Some(recorder) = video.take()
+        && let Err(error) = recorder.finish()
+    {
+        warnings.push(format!("Could not finalize video output: {error:#}"));
     }
 
     write_jpeg(&output_path, &stacked_image, 95)?;
@@ -860,6 +858,7 @@ fn capture_motion(
     Ok(Some((corrections, analytics)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_rotation(
     samples: &HashMap<usize, GrayImage>,
     reference: &GrayImage,
@@ -1063,8 +1062,8 @@ fn quadratic_fit(x: &[f32], y: &[f32]) -> Vec<f32> {
         }
         matrix.swap(column, pivot);
         let divisor = matrix[column][column];
-        for value in column..4 {
-            matrix[column][value] /= divisor;
+        for cell in matrix[column].iter_mut().skip(column) {
+            *cell /= divisor;
         }
         for row in 0..3 {
             if row == column {
@@ -1096,7 +1095,7 @@ fn frame_batch_size(dimensions: (u32, u32), threads: usize, memory_limit_mb: usi
 }
 
 fn should_emit_preview(processed_frames: usize) -> bool {
-    processed_frames > 0 && processed_frames % PREVIEW_EVERY_N_FRAMES == 0
+    processed_frames > 0 && processed_frames.is_multiple_of(PREVIEW_EVERY_N_FRAMES)
 }
 
 fn process_frame(
@@ -1108,21 +1107,20 @@ fn process_frame(
 ) -> Result<RgbImage> {
     let mut image = decode_rgb(path, options.brightness_boost)
         .with_context(|| format!("Processing {}", path.display()))?;
-    if let Some(correction) = corrections.get(index) {
-        if correction.tx.abs() > f32::EPSILON
+    if let Some(correction) = corrections.get(index)
+        && (correction.tx.abs() > f32::EPSILON
             || correction.ty.abs() > f32::EPSILON
             || correction.angle.abs() > f32::EPSILON
-            || correction.shear.abs() > f32::EPSILON
-        {
-            let matrix = compose_affine(
-                correction.tx,
-                correction.ty,
-                correction.angle,
-                correction.shear,
-                (image.width() as f32 / 2.0, image.height() as f32 / 2.0),
-            );
-            image = warp_rgb(&image, matrix);
-        }
+            || correction.shear.abs() > f32::EPSILON)
+    {
+        let matrix = compose_affine(
+            correction.tx,
+            correction.ty,
+            correction.angle,
+            correction.shear,
+            (image.width() as f32 / 2.0, image.height() as f32 / 2.0),
+        );
+        image = warp_rgb(&image, matrix);
     }
     if let Some(export_dir) = export_dir {
         let name = path.file_stem().unwrap_or_default();

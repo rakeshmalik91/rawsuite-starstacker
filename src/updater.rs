@@ -80,14 +80,14 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 /// `InstallVersion` recorded by the MSI installer when it is newer (release
 /// builds are tagged by date while the package version stays `0.1.0`).
 pub fn current_version() -> String {
-    let mut best = CURRENT_VERSION.to_string();
+    let current = CURRENT_VERSION.to_string();
     #[cfg(windows)]
     if let Some(installed) = installed_version()
-        && is_newer(&installed, &best)
+        && is_newer(&installed, &current)
     {
-        best = installed;
+        return installed;
     }
-    best
+    current
 }
 
 #[cfg(windows)]
@@ -168,14 +168,18 @@ struct GhAsset {
 }
 
 fn hidden_command(program: &str) -> std::process::Command {
-    let mut cmd = std::process::Command::new(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = std::process::Command::new(program);
         cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
     }
-    cmd
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new(program)
+    }
 }
 
 pub fn spawn_check(tx: Sender<UpdateEvent>, repaint: Option<eframe::egui::Context>) {
@@ -252,16 +256,7 @@ fn parse_latest_release(body: &str) -> Result<ReleaseInfo, String> {
         .find(|candidate| !candidate.draft)
         .ok_or_else(|| "No published releases found.".to_string())?;
     let version = release.tag_name.trim().trim_start_matches('v').to_string();
-    let msi_url = release
-        .assets
-        .iter()
-        .find(|asset| asset.name.to_ascii_lowercase().ends_with(".msi"))
-        .map(|asset| asset.browser_download_url.clone());
-    let zip_url = release
-        .assets
-        .iter()
-        .find(|asset| asset.name.to_ascii_lowercase().ends_with("-win64.zip"))
-        .map(|asset| asset.browser_download_url.clone());
+    let (msi_url, zip_url) = select_release_asset_urls(&release.assets);
     Ok(ReleaseInfo {
         version,
         name: release
@@ -392,16 +387,79 @@ fn download_via_gh(url: &str, dest: &Path) -> Result<(), String> {
     }
 }
 
-/// Launches the MSI installer for a downloaded update. The installer runs
-/// interactively (per-user, no elevation prompt).
+/// Launches the downloaded OS installer/package (interactive per-user MSI on
+/// Windows, or opens `.dmg`/`.AppImage` via the OS handler on macOS/Linux).
 pub fn launch_msi(path: &Path) -> Result<(), String> {
-    std::process::Command::new("msiexec")
-        .arg("/i")
-        .arg(path.as_os_str())
-        .arg("/passive")
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("Could not launch the installer: {error}"))
+    #[cfg(windows)]
+    {
+        std::process::Command::new("msiexec")
+            .arg("/i")
+            .arg(path.as_os_str())
+            .arg("/passive")
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("Could not launch the installer: {error}"))
+    }
+    #[cfg(not(windows))]
+    {
+        open::that(path).map_err(|error| format!("Could not open downloaded update: {error}"))
+    }
+}
+
+fn select_release_asset_urls(assets: &[GhAsset]) -> (Option<String>, Option<String>) {
+    let installer_url = {
+        #[cfg(target_os = "windows")]
+        {
+            assets
+                .iter()
+                .find(|asset| asset.name.to_ascii_lowercase().ends_with(".msi"))
+                .map(|asset| asset.browser_download_url.clone())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assets
+                .iter()
+                .find(|asset| asset.name.to_ascii_lowercase().ends_with(".dmg"))
+                .map(|asset| asset.browser_download_url.clone())
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            assets
+                .iter()
+                .find(|asset| asset.name.to_ascii_lowercase().ends_with(".appimage"))
+                .map(|asset| asset.browser_download_url.clone())
+        }
+    };
+    let archive_url = {
+        #[cfg(target_os = "windows")]
+        {
+            assets
+                .iter()
+                .find(|asset| asset.name.to_ascii_lowercase().ends_with("-win64.zip"))
+                .map(|asset| asset.browser_download_url.clone())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assets
+                .iter()
+                .find(|asset| {
+                    let n = asset.name.to_ascii_lowercase();
+                    n.contains("macos") && n.ends_with(".tar.gz")
+                })
+                .map(|asset| asset.browser_download_url.clone())
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            assets
+                .iter()
+                .find(|asset| {
+                    let n = asset.name.to_ascii_lowercase();
+                    n.contains("linux") && n.ends_with(".tar.gz")
+                })
+                .map(|asset| asset.browser_download_url.clone())
+        }
+    };
+    (installer_url, archive_url)
 }
 
 #[cfg(test)]
@@ -424,6 +482,61 @@ mod tests {
         assert!(!is_newer("2026.12.09", "2026.12.09"));
         assert!(!is_newer("2026.12.09", "2026.12.10"));
         assert!(!is_newer("0.1.0", "2026.12.09"));
+    }
+
+    #[test]
+    fn select_release_asset_urls_picks_os_appropriate_packages() {
+        let assets = vec![
+            GhAsset {
+                name: "rawsuite-starstacker-v1-win64.zip".to_string(),
+                browser_download_url: "https://example.com/win64.zip".to_string(),
+            },
+            GhAsset {
+                name: "rawsuite-starstacker-v1.msi".to_string(),
+                browser_download_url: "https://example.com/win.msi".to_string(),
+            },
+            GhAsset {
+                name: "rawsuite-starstacker-v1-macos-arm64.dmg".to_string(),
+                browser_download_url: "https://example.com/mac.dmg".to_string(),
+            },
+            GhAsset {
+                name: "rawsuite-starstacker-v1-macos-arm64.tar.gz".to_string(),
+                browser_download_url: "https://example.com/mac.tar.gz".to_string(),
+            },
+            GhAsset {
+                name: "rawsuite-starstacker-v1-linux-x64.AppImage".to_string(),
+                browser_download_url: "https://example.com/linux.AppImage".to_string(),
+            },
+            GhAsset {
+                name: "rawsuite-starstacker-v1-linux-x64.tar.gz".to_string(),
+                browser_download_url: "https://example.com/linux.tar.gz".to_string(),
+            },
+        ];
+        let (installer, archive) = select_release_asset_urls(&assets);
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            (installer.as_deref(), archive.as_deref()),
+            (
+                Some("https://example.com/win.msi"),
+                Some("https://example.com/win64.zip")
+            )
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            (installer.as_deref(), archive.as_deref()),
+            (
+                Some("https://example.com/mac.dmg"),
+                Some("https://example.com/mac.tar.gz")
+            )
+        );
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert_eq!(
+            (installer.as_deref(), archive.as_deref()),
+            (
+                Some("https://example.com/linux.AppImage"),
+                Some("https://example.com/linux.tar.gz")
+            )
+        );
     }
 
     #[test]

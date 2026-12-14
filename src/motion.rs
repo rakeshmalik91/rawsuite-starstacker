@@ -403,7 +403,7 @@ pub fn median_filter_motion(motions: &[RelativeMotion]) -> Vec<RelativeMotion> {
     if motions.len() <= 4 {
         return filtered;
     }
-    for index in 0..motions.len() {
+    for (index, item) in filtered.iter_mut().enumerate() {
         let start = index.saturating_sub(2);
         let end = (index + 3).min(motions.len());
         let mut angles: Vec<f32> = motions[start..end]
@@ -414,8 +414,8 @@ pub fn median_filter_motion(motions: &[RelativeMotion]) -> Vec<RelativeMotion> {
             .iter()
             .map(|motion| motion.shear)
             .collect();
-        filtered[index].angle = median(&mut angles);
-        filtered[index].shear = median(&mut shears);
+        item.angle = median(&mut angles);
+        item.shear = median(&mut shears);
     }
     filtered
 }
@@ -438,7 +438,7 @@ fn estimate_rotation(
     if ref_features.len() < 10 || curr_features.len() < 10 {
         return 0.0;
     }
-    let matches = match_features(&ref_features, &curr_features);
+    let matches = match_features(ref_features, curr_features);
     if matches.len() < 6 {
         return 0.0;
     }
@@ -763,7 +763,7 @@ fn optimal_dft_size(size: usize) -> usize {
     loop {
         let mut remainder = candidate;
         for factor in [2, 3, 5] {
-            while remainder % factor == 0 {
+            while remainder.is_multiple_of(factor) {
                 remainder /= factor;
             }
         }
@@ -923,8 +923,8 @@ fn polynomial_fit(x: &[f32], y: &[f32]) -> Vec<f32> {
         }
         matrix.swap(column, pivot);
         let divisor = matrix[column][column];
-        for value in column..4 {
-            matrix[column][value] /= divisor;
+        for cell in matrix[column].iter_mut().skip(column) {
+            *cell /= divisor;
         }
         for row in 0..3 {
             if row == column {

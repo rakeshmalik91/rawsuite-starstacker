@@ -130,6 +130,7 @@ fn tab_for_stage_start(
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum UiMessage {
     Stack(StackEvent),
     InputPreview(PathBuf, Result<RgbImage, String>),
@@ -547,10 +548,11 @@ impl StarTrailApp {
                 profile.maximized = maximized;
             }
             if !profile.maximized {
-                if let Some(inner) = viewport.inner_rect {
-                    if inner.width() >= 300.0 && inner.height() >= 200.0 {
-                        profile.window_size = [inner.width(), inner.height()];
-                    }
+                if let Some(inner) = viewport.inner_rect
+                    && inner.width() >= 300.0
+                    && inner.height() >= 200.0
+                {
+                    profile.window_size = [inner.width(), inner.height()];
                 }
                 if let Some(outer) = viewport.outer_rect {
                     profile.window_pos = Some([outer.min.x, outer.min.y]);
@@ -691,22 +693,22 @@ impl StarTrailApp {
 
     fn update_settings_history(&mut self, context: &egui::Context) {
         let current = self.processing_settings();
-        if let Some(previous) = &self.observed_settings {
-            if previous != &current {
-                let before = self
-                    .pending_settings_history
-                    .as_ref()
-                    .map(|pending| pending.before.clone())
-                    .unwrap_or_else(|| previous.clone());
-                if before == current {
-                    self.pending_settings_history = None;
-                } else {
-                    self.pending_settings_history = Some(PendingSettingsHistory {
-                        summary: settings_change_summary(&before, &current),
-                        before,
-                        changed_at: Instant::now(),
-                    });
-                }
+        if let Some(previous) = &self.observed_settings
+            && previous != &current
+        {
+            let before = self
+                .pending_settings_history
+                .as_ref()
+                .map(|pending| pending.before.clone())
+                .unwrap_or_else(|| previous.clone());
+            if before == current {
+                self.pending_settings_history = None;
+            } else {
+                self.pending_settings_history = Some(PendingSettingsHistory {
+                    summary: settings_change_summary(&before, &current),
+                    before,
+                    changed_at: Instant::now(),
+                });
             }
         }
         self.observed_settings = Some(current);
@@ -721,17 +723,16 @@ impl StarTrailApp {
             .pending_settings_history
             .as_ref()
             .is_some_and(|pending| pending.changed_at.elapsed() >= SETTINGS_HISTORY_IDLE)
+            && let Some(pending) = self.pending_settings_history.take()
         {
-            if let Some(pending) = self.pending_settings_history.take() {
-                if self.settings_history.len() == SETTINGS_HISTORY_LIMIT {
-                    self.settings_history.remove(0);
-                }
-                self.settings_history.push(SettingsHistoryItem {
-                    before: pending.before,
-                    summary: pending.summary,
-                    time: chrono::Local::now().format("%H:%M:%S").to_string(),
-                });
+            if self.settings_history.len() == SETTINGS_HISTORY_LIMIT {
+                self.settings_history.remove(0);
             }
+            self.settings_history.push(SettingsHistoryItem {
+                before: pending.before,
+                summary: pending.summary,
+                time: chrono::Local::now().format("%H:%M:%S").to_string(),
+            });
         }
     }
 
@@ -1561,29 +1562,29 @@ impl StarTrailApp {
                         self.start_processing();
                     }
                 });
-                if self.running {
-                    if let Some(progress) = &self.progress {
-                        ui.add_space(4.0);
-                        let fraction = if progress.total > 0 {
-                            progress.current as f32 / progress.total as f32
-                        } else {
-                            0.0
-                        };
-                        ui.horizontal(|ui| {
-                            let bar_width = (ui.available_width() - 78.0).max(80.0);
-                            ui.add(
-                                egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
-                                    .desired_width(bar_width)
-                                    .show_percentage(),
-                            );
-                            let eta = self
-                                .progress_eta
-                                .map(format_eta)
-                                .unwrap_or_else(|| "--:--".into());
-                            ui.label(format!("ETA {eta}"));
-                        });
-                        ui.label(format!("{:?}: {}", progress.stage, progress.message));
-                    }
+                if self.running
+                    && let Some(progress) = &self.progress
+                {
+                    ui.add_space(4.0);
+                    let fraction = if progress.total > 0 {
+                        progress.current as f32 / progress.total as f32
+                    } else {
+                        0.0
+                    };
+                    ui.horizontal(|ui| {
+                        let bar_width = (ui.available_width() - 78.0).max(80.0);
+                        ui.add(
+                            egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
+                                .desired_width(bar_width)
+                                .show_percentage(),
+                        );
+                        let eta = self
+                            .progress_eta
+                            .map(format_eta)
+                            .unwrap_or_else(|| "--:--".into());
+                        ui.label(format!("ETA {eta}"));
+                    });
+                    ui.label(format!("{:?}: {}", progress.stage, progress.message));
                 }
             });
     }
@@ -1862,27 +1863,25 @@ impl StarTrailApp {
                 ));
                 ui.label(result.output_path.display().to_string());
                 ui.horizontal(|ui| {
-                    if ui.button("Open image").clicked() {
-                        if let Err(error) = open::that(&result.output_path) {
-                            self.set_status(format!("Could not open image: {error}"), true);
-                        }
+                    if ui.button("Open image").clicked()
+                        && let Err(error) = open::that(&result.output_path)
+                    {
+                        self.set_status(format!("Could not open image: {error}"), true);
                     }
-                    if ui.button("Open output folder").clicked() {
-                        if let Some(parent) = result.output_path.parent() {
-                            if let Err(error) = open::that(parent) {
-                                self.set_status(
-                                    format!("Could not open output folder: {error}"),
-                                    true,
-                                );
-                            }
-                        }
+                    if ui.button("Open output folder").clicked()
+                        && let Some(parent) = result.output_path.parent()
+                        && let Err(error) = open::that(parent)
+                    {
+                        self.set_status(
+                            format!("Could not open output folder: {error}"),
+                            true,
+                        );
                     }
-                    if let Some(video) = &result.video_path {
-                        if ui.button("Open video").clicked() {
-                            if let Err(error) = open::that(video) {
-                                self.set_status(format!("Could not open video: {error}"), true);
-                            }
-                        }
+                    if let Some(video) = &result.video_path
+                        && ui.button("Open video").clicked()
+                        && let Err(error) = open::that(video)
+                    {
+                        self.set_status(format!("Could not open video: {error}"), true);
                     }
                 });
                 for warning in &result.warnings {
@@ -2021,11 +2020,15 @@ impl StarTrailApp {
                 }
                 updater::UpdateEvent::Downloaded(path) => {
                     self.update_busy = false;
-                    let is_msi = path
+                    let is_installer = path
                         .extension()
                         .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("msi"));
-                    if is_msi {
+                        .is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("msi")
+                                || ext.eq_ignore_ascii_case("dmg")
+                                || ext.eq_ignore_ascii_case("appimage")
+                        });
+                    if is_installer {
                         match updater::launch_msi(&path) {
                             Ok(()) => {
                                 self.update_status =
@@ -2063,11 +2066,11 @@ impl StarTrailApp {
 impl eframe::App for StarTrailApp {
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let context = root_ui.ctx().clone();
-        if self.center_on_startup {
-            if let Some(command) = egui::ViewportCommand::center_on_screen(&context) {
-                context.send_viewport_cmd(command);
-                self.center_on_startup = false;
-            }
+        if self.center_on_startup
+            && let Some(command) = egui::ViewportCommand::center_on_screen(&context)
+        {
+            context.send_viewport_cmd(command);
+            self.center_on_startup = false;
         }
         self.poll_messages(&context);
         self.poll_update_events(&context);
@@ -2258,10 +2261,10 @@ pub fn run(skip_splash: bool, initial_folder: Option<PathBuf>) -> eframe::Result
         .with_min_inner_size([1050.0, 680.0])
         .with_maximized(profile.maximized)
         .with_icon(icon);
-    if !profile.maximized {
-        if let Some([x, y]) = profile.window_pos {
-            viewport = viewport.with_position(egui::pos2(x, y));
-        }
+    if !profile.maximized
+        && let Some([x, y]) = profile.window_pos
+    {
+        viewport = viewport.with_position(egui::pos2(x, y));
     }
     let options = eframe::NativeOptions {
         viewport,
