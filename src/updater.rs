@@ -13,7 +13,10 @@ use crossbeam_channel::Sender;
 use serde::Deserialize;
 
 pub const GITHUB_REPO: &str = "rakeshmalik91/rawsuite-starstacker";
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT_VERSION: &str = match option_env!("RAWSUITE_BUILD_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 const USER_AGENT: &str = "RawSuite-StarStacker updater";
 
 #[derive(Debug, Clone)]

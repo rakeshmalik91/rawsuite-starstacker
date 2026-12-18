@@ -39,8 +39,13 @@ goto parse_args
 :args_done
 
 if "%SKIP_BUILD%"=="0" (
+    set "BUILD_REL_VER=%REL_VER%"
+    if not defined BUILD_REL_VER (
+        for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyy.MM.dd"') do set "BUILD_REL_VER=%%i"
+    )
+    set "RAWSUITE_VERSION=%BUILD_REL_VER%"
     echo ============================================
-    echo  Building RawSuite - StarStacker ^(release^)
+    echo  Building RawSuite - StarStacker ^(release %BUILD_REL_VER%^)
     echo ============================================
     "%CARGO_BIN%" build --release --manifest-path "%REPO_DIR%\Cargo.toml"
     if errorlevel 1 (
