@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RawSuite: StarStacker — Star Trail Stacking in Rust</title>
+<meta name="description" content="Combine RAW or raster image sequences into star trails with in-process RAW development, stabilization, brightness filtering, and MP4 trail video export.">
+<link rel="icon" type="image/png" href="assets/icon.png">
+<style>
+  :root {
+    --bg: #0a0d14;
+    --surface: #121722;
+    --surface-2: #182030;
+    --border: rgba(148, 163, 184, 0.16);
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #3b82f6;
+    --accent-2: #60a5fa;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; line-height: 1.6; }
+  a { color: var(--accent-2); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+  header { padding: 28px 0; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border); gap: 16px; flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 12px; font-weight: 700; font-size: 18px; color: #fff; }
+  .brand img { width: 38px; height: 38px; border-radius: 9px; }
+  nav { display: flex; gap: 20px; font-size: 14px; flex-wrap: wrap; }
+  nav a { color: var(--muted); }
+  nav a:hover { color: #fff; text-decoration: none; }
+  .hero { padding: 64px 0 40px; text-align: center; }
+  .badge { display: inline-block; padding: 4px 12px; border-radius: 999px; background: rgba(59, 130, 246, 0.14); border: 1px solid rgba(59, 130, 246, 0.35); color: var(--accent-2); font-size: 12px; font-weight: 600; margin-bottom: 18px; }
+  h1 { font-size: clamp(32px, 5vw, 52px); line-height: 1.1; margin: 0 auto 18px; max-width: 780px; letter-spacing: -0.02em; }
+  .lead { font-size: 18px; color: var(--muted); max-width: 680px; margin: 0 auto 30px; }
+  .cta { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+  .btn { padding: 12px 22px; border-radius: 10px; font-weight: 600; font-size: 15px; border: 1px solid var(--border); background: var(--surface); color: #fff; display: inline-flex; align-items: center; gap: 8px; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); }
+  .btn:hover { filter: brightness(1.08); text-decoration: none; }
+  .shot { margin: 44px auto 0; border-radius: 14px; overflow: hidden; border: 1px solid var(--border); box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55); background: var(--surface); }
+  .shot img { width: 100%; display: block; }
+  .compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px; margin-top: 18px; }
+  .compare figure { margin: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+  .compare img { width: 100%; display: block; }
+  .compare figcaption { padding: 12px 16px; font-size: 14px; color: var(--muted); }
+  section { padding: 56px 0; border-top: 1px solid var(--border); }
+  h2 { font-size: 28px; margin: 0 0 12px; letter-spacing: -0.015em; }
+  .sub { color: var(--muted); margin: 0 0 28px; max-width: 660px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 18px; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 22px; }
+  .card h3 { margin: 0 0 8px; font-size: 17px; color: #fff; }
+  .card p { margin: 0; color: var(--muted); font-size: 14.5px; }
+  pre { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; overflow-x: auto; font-size: 13.5px; color: #cbd5e1; }
+  footer { padding: 36px 0 48px; border-top: 1px solid var(--border); color: var(--muted); font-size: 13.5px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <img src="assets/icon.png" alt="RawSuite: StarStacker">
+      <span>RawSuite: StarStacker</span>
+    </div>
+    <nav>
+      <a href="https://rakeshmalik91.github.io/">← All Apps</a>
+      <a href="#features">Features</a>
+      <a href="#results">Results</a>
+      <a href="#quickstart">Quick Start</a>
+      <a href="https://github.com/rakeshmalik91/rawsuite-starstacker/releases" target="_blank" rel="noopener noreferrer">Releases ↗</a>
+      <a href="https://github.com/rakeshmalik91/rawsuite-starstacker" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="hero">
+      <div class="badge">Rust · In-Process RAW · Zero External Tools</div>
+      <h1>Stack RAW Star Trails Without External Dependencies.</h1>
+      <p class="lead">Combine RAW or raster image sequences into star trails with a per-channel Lighten blend, optional ground or star stabilization, brightness filtering, and MP4 trail videos.</p>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/rakeshmalik91/rawsuite-starstacker/releases" target="_blank" rel="noopener noreferrer">Releases ↗</a>
+        <a class="btn" href="https://github.com/rakeshmalik91/rawsuite-starstacker" target="_blank" rel="noopener noreferrer">GitHub Repository ↗</a>
+        <a class="btn" href="#quickstart">Quick Start</a>
+      </div>
+      <div class="shot">
+        <img src="assets/screenshot.jpg" alt="RawSuite: StarStacker Workspace">
+      </div>
+    </div>
+
+    <section id="features">
+      <h2>Key Features</h2>
+      <p class="sub">Everything—from RAW decoding via <code>rawler</code> to EXIF copying and MP4 encoding—runs in-process in Rust.</p>
+      <div class="grid">
+        <div class="card">
+          <h3>In-Process RAW Stacking</h3>
+          <p>Full-resolution RAW development plus JPEG, PNG, and TIFF support with zero calls to ExifTool, RawTherapee, or FFmpeg.</p>
+        </div>
+        <div class="card">
+          <h3>Ground &amp; Star Stabilization</h3>
+          <p>Optional landscape lock or brightest-star tracking with motion smoothing, rotation correction, and ground shear adjustment.</p>
+        </div>
+        <div class="card">
+          <h3>Brightness Filtering</h3>
+          <p>Automatic or manual brightness thresholds to automatically reject clouds, headlights, or unwanted frames from the stack.</p>
+        </div>
+        <div class="card">
+          <h3>EXIF-Preserving JPEG Output</h3>
+          <p>Writes full-resolution JPEGs with compatible EXIF metadata copied straight from the source sequence.</p>
+        </div>
+        <div class="card">
+          <h3>MP4 Trail Videos</h3>
+          <p>Export progressive growing star-trail videos or stabilized frame sequences directly to MP4 up to 4K.</p>
+        </div>
+        <div class="card">
+          <h3>Memory-Budgeted Parallelism</h3>
+          <p>Processes frames in parallel batches under a configurable memory limit with live previews, filmstrip, and brightness/motion diagnostics.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="results">
+      <h2>Results</h2>
+      <p class="sub">Compare standard Lighten stacking with ground-stabilized stacking and motion smoothing.</p>
+      <div class="compare">
+        <figure>
+          <img src="assets/trail-standard.jpg" alt="Standard star trail stacking">
+          <figcaption>Standard stacking</figcaption>
+        </figure>
+        <figure>
+          <img src="assets/trail-stabilized.jpg" alt="Ground stabilized star trail stacking">
+          <figcaption>Ground stabilized (smoothed)</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="quickstart">
+      <h2>Quick Start</h2>
+      <p class="sub">Requires Rust. Build both the desktop GUI and CLI in one command.</p>
+      <pre><code># Build GUI and CLI
+cargo build --release
+
+# Launch desktop app with a folder
+cargo run --release -- "path/to/frames"
+
+# Stack via CLI with ground stabilization &amp; MP4 video
+cargo run --release --bin rawsuite-starstacker-cli -- "path/to/frames" --ground-stabilize --video --fps 30</code></pre>
+    </section>
+  </main>
+
+  <footer>
+    <span>MIT License · RawSuite: StarStacker</span>
+    <span>By Rakesh Malik · Co-authored by Gemini 4 Hydrogen, Meta Muse Ember 1.1 &amp; GitHub Copilot Fusion</span>
+  </footer>
+</div>
+</body>
+</html>
