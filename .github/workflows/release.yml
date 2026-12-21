@@ -23,12 +23,18 @@ on:
         required: false
         type: boolean
         default: false
+      release_notice:
+        description: "Notice prepended to release description"
+        required: false
+        type: string
+        default: "> ⚠️ This is an alpha build and linux and macos builds are untested"
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  DEFAULT_RELEASE_NOTICE: "> ⚠️ This is an alpha build and linux and macos builds are untested"
 
 jobs:
   resolve:
@@ -452,6 +458,7 @@ jobs:
       - name: Create or replace GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_NOTICE: ${{ inputs.release_notice != '' && inputs.release_notice || env.DEFAULT_RELEASE_NOTICE }}
         run: |
           set -euo pipefail
           title="rawsuite-starstacker-${VERSION}"
@@ -462,6 +469,7 @@ jobs:
             gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}"
           done
           args=(--title "$title" --generate-notes)
+          if [ -n "$RELEASE_NOTICE" ]; then args+=(--notes "$RELEASE_NOTICE"); fi
           if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
           if [ "$DRAFT" = "true" ]; then args+=(--draft); fi
           gh release create "$TAG" "${args[@]}" --repo "$GITHUB_REPOSITORY" dist/*

@@ -21,6 +21,7 @@ set "NO_PUBLISH=0"
 set "REMOVE_OLDER=0"
 set "NO_MSI=0"
 set "REL_VER="
+if not defined PKG_RELEASE_NOTICE set "PKG_RELEASE_NOTICE="
 :parse_args
 if "%~1"=="" goto args_done
 if /I "%~1"=="--skip-build" (
@@ -31,6 +32,9 @@ if /I "%~1"=="--skip-build" (
     set "REMOVE_OLDER=1"
 ) else if /I "%~1"=="--no-msi" (
     set "NO_MSI=1"
+) else if /I "%~1"=="--notice" (
+    shift
+    set "PKG_RELEASE_NOTICE=%~1"
 ) else if not defined REL_VER (
     set "REL_VER=%~1"
 )
