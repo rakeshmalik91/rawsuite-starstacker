@@ -52,7 +52,7 @@ Relative motion is cleaned and accumulated before smoothing. Translation and she
 
 ### Decode, transform, and stack
 
-RAW files are decoded and developed in-process at full resolution. Raster files are decoded directly. EXIF orientation is applied before processing, then the optional brightness factor and motion correction are applied. Transform matrices are centered on each decoded frame.
+RAW files (`ARW`, `CR2`, `CR3`, `CRW`, `DNG`, `GPR`, `ERF`, `FFF`, `IIQ`, `KDC`, `DCR`, `K25`, `MEF`, `MOS`, `MRW`, `NEF`, `NRW`, `ORF`, `ORI`, `PEF`, `RAF`, `RAW`, `RW2`, `RWL`, `SR2`, `SRF`, `SRW`, `X3F`, `3FR`, and any additional extensions reported by `rawler`) are decoded and developed in-process at full resolution, falling back to the embedded full/preview/thumbnail image if linear development fails (and thumbnails fall back to full RAW decode if no embedded preview exists). Raster files are decoded directly. EXIF orientation is applied before processing, then the optional brightness factor and motion correction are applied. Transform matrices are centered on each decoded frame.
 
 The stack is updated per channel:
 

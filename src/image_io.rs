@@ -18,6 +18,13 @@ use rawler::{
 };
 use rayon::prelude::*;
 
+/// Known camera RAW file extensions supported via `rawler`.
+pub const RAW_EXTENSIONS: &[&str] = &[
+    "arw", "cr2", "cr3", "crw", "dng", "gpr", "erf", "fff", "iiq", "kdc", "dcr", "k25", "mef",
+    "mos", "mrw", "nef", "nrw", "orf", "ori", "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf",
+    "srw", "x3f", "3fr",
+];
+
 const RASTER_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "tif", "tiff"];
 
 pub fn is_supported_image(path: &Path) -> bool {
@@ -25,19 +32,23 @@ pub fn is_supported_image(path: &Path) -> bool {
         return false;
     };
     let extension = extension.to_ascii_lowercase();
-    RASTER_EXTENSIONS.contains(&extension.as_str())
-        || rawler::decoders::supported_extensions()
-            .iter()
-            .any(|supported| supported.eq_ignore_ascii_case(&extension))
+    RASTER_EXTENSIONS.contains(&extension.as_str()) || is_raw_extension_str(&extension)
 }
 
 pub fn is_raw_image(path: &Path) -> bool {
     let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
         return false;
     };
-    rawler::decoders::supported_extensions()
+    is_raw_extension_str(extension)
+}
+
+fn is_raw_extension_str(extension: &str) -> bool {
+    RAW_EXTENSIONS
         .iter()
         .any(|supported| supported.eq_ignore_ascii_case(extension))
+        || rawler::decoders::supported_extensions()
+            .iter()
+            .any(|supported| supported.eq_ignore_ascii_case(extension))
 }
 
 pub fn decode_rgb(path: &Path, brightness: f32) -> Result<RgbImage> {
@@ -158,16 +169,40 @@ fn decode_raw_rgb(path: &Path) -> Result<(RgbImage, u16)> {
     let decoder = rawler::get_decoder(&source)
         .map_err(|error| anyhow!("Selecting RAW decoder for {}: {error}", path.display()))?;
     let params = RawDecodeParams::default();
-    let raw = decoder
+    let fallback_orientation = decoder
+        .raw_metadata(&source, &params)
+        .ok()
+        .and_then(|metadata| metadata.exif.orientation)
+        .unwrap_or(1);
+
+    let raw_result = decoder
         .raw_image(&source, &params, false)
-        .map_err(|error| anyhow!("Decoding RAW {}: {error}", path.display()))?;
-    let orientation = raw.orientation.to_u16();
-    let developed = RawDevelop::default()
-        .develop_intermediate(&raw)
-        .map_err(|error| anyhow!("Developing RAW {}: {error}", path.display()))?;
-    intermediate_to_rgb(developed)
-        .map(|image| (image, orientation))
-        .with_context(|| format!("Converting developed RAW pixels from {}", path.display()))
+        .map_err(|error| anyhow!("Decoding RAW {}: {error}", path.display()))
+        .and_then(|raw| {
+            let orientation = raw.orientation.to_u16();
+            let developed = RawDevelop::default()
+                .develop_intermediate(&raw)
+                .map_err(|error| anyhow!("Developing RAW {}: {error}", path.display()))?;
+            intermediate_to_rgb(developed)
+                .map(|image| (image, orientation))
+                .with_context(|| format!("Converting developed RAW pixels from {}", path.display()))
+        });
+
+    if let Ok(result) = raw_result {
+        return Ok(result);
+    }
+
+    if let Some(image) = decoder
+        .full_image(&source, &params)
+        .ok()
+        .flatten()
+        .or_else(|| decoder.preview_image(&source, &params).ok().flatten())
+        .or_else(|| decoder.thumbnail_image(&source, &params).ok().flatten())
+    {
+        return Ok((image.to_rgb8(), fallback_orientation));
+    }
+
+    raw_result
 }
 
 fn decode_raw_thumbnail(path: &Path) -> Result<(DynamicImage, u16)> {
@@ -176,19 +211,22 @@ fn decode_raw_thumbnail(path: &Path) -> Result<(DynamicImage, u16)> {
     let decoder = rawler::get_decoder(&source)
         .map_err(|error| anyhow!("Selecting RAW decoder for {}: {error}", path.display()))?;
     let params = RawDecodeParams::default();
-    let image = decoder
-        .thumbnail_image(&source, &params)
-        .ok()
-        .flatten()
-        .or_else(|| decoder.preview_image(&source, &params).ok().flatten())
-        .or_else(|| decoder.full_image(&source, &params).ok().flatten())
-        .ok_or_else(|| anyhow!("No embedded thumbnail or preview in {}", path.display()))?;
     let orientation = decoder
         .raw_metadata(&source, &params)
         .ok()
         .and_then(|metadata| metadata.exif.orientation)
         .unwrap_or(1);
-    Ok((image, orientation))
+    if let Some(image) = decoder
+        .thumbnail_image(&source, &params)
+        .ok()
+        .flatten()
+        .or_else(|| decoder.preview_image(&source, &params).ok().flatten())
+        .or_else(|| decoder.full_image(&source, &params).ok().flatten())
+    {
+        return Ok((image, orientation));
+    }
+    let (rgb, dev_orientation) = decode_raw_rgb(path)?;
+    Ok((DynamicImage::ImageRgb8(rgb), dev_orientation))
 }
 
 fn intermediate_to_rgb(intermediate: Intermediate) -> Result<RgbImage> {
@@ -338,7 +376,51 @@ mod tests {
     fn supported_extension_check_is_case_insensitive() {
         assert!(is_supported_image(Path::new("frame.ARW")));
         assert!(is_supported_image(Path::new("frame.JpEg")));
+        assert!(is_raw_image(Path::new("frame.fff")));
+        assert!(is_raw_image(Path::new("frame.CR3")));
+        assert!(is_raw_image(Path::new("frame.3fr")));
+        assert!(is_raw_image(Path::new("frame.gpr")));
         assert!(!is_supported_image(Path::new("notes.txt")));
+    }
+
+    #[test]
+    fn decodes_all_raw_formats_in_test_corpus() {
+        let dir = std::env::var_os("RAWSUITE_TEST_IMAGES_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../rawsuite-pick/resources/test-images")
+            });
+        if !dir.is_dir() {
+            if std::env::var_os("RAWSUITE_TEST_IMAGES_REQUIRED").is_some() {
+                panic!("Missing required test images dir: {}", dir.display());
+            }
+            return;
+        }
+        let mut raw_files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file() && is_raw_image(p))
+            .collect();
+        raw_files.sort();
+        assert!(
+            !raw_files.is_empty(),
+            "No RAW files found in {}",
+            dir.display()
+        );
+        for path in &raw_files {
+            assert!(
+                is_supported_image(path),
+                "RAW file not marked supported: {}",
+                path.display()
+            );
+            let thumb = decode_thumbnail(path, 256)
+                .unwrap_or_else(|e| panic!("decode_thumbnail failed for {}: {e}", path.display()));
+            assert!(thumb.width() > 0 && thumb.height() > 0);
+            let full = decode_rgb(path, 1.0)
+                .unwrap_or_else(|e| panic!("decode_rgb failed for {}: {e}", path.display()));
+            assert!(full.width() > 0 && full.height() > 0);
+        }
     }
 
     #[test]

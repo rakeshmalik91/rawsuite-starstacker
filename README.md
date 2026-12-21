@@ -106,7 +106,7 @@ Use `rawsuite-starstacker-cli --help` to see all flags. Common options:
 | `--fps <count>`            | MP4 frame rate; default is `30`.                                                                                                                                                     |
 | `--video-width <pixels>`   | Maximum MP4 width; default is `3840`. Use `0` for the largest size supported by the encoder; output is constrained to 3840x2160 landscape or 2160x3840 portrait.                     |
 
-Supported raster formats include JPEG, PNG, and TIFF. RAW extensions are provided by the in-process Rawler decoder.
+Supported raster formats include JPEG, PNG, and TIFF. Supported RAW extensions (via the in-process Rawler decoder, with embedded full/preview/thumbnail fallback when linear development fails) include `ARW`, `CR2`, `CR3`, `CRW`, `DNG`, `GPR`, `ERF`, `FFF`, `IIQ`, `KDC`, `DCR`, `K25`, `MEF`, `MOS`, `MRW`, `NEF`, `NRW`, `ORF`, `ORI`, `PEF`, `RAF`, `RAW`, `RW2`, `RWL`, `SR2`, `SRF`, `SRW`, `X3F`, and `3FR` (plus any additional extensions reported by `rawler`).
 
 ## Results
 
