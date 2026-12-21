@@ -1872,10 +1872,7 @@ impl StarTrailApp {
                         && let Some(parent) = result.output_path.parent()
                         && let Err(error) = open::that(parent)
                     {
-                        self.set_status(
-                            format!("Could not open output folder: {error}"),
-                            true,
-                        );
+                        self.set_status(format!("Could not open output folder: {error}"), true);
                     }
                     if let Some(video) = &result.video_path
                         && ui.button("Open video").clicked()
@@ -2020,14 +2017,14 @@ impl StarTrailApp {
                 }
                 updater::UpdateEvent::Downloaded(path) => {
                     self.update_busy = false;
-                    let is_installer = path
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| {
-                            ext.eq_ignore_ascii_case("msi")
-                                || ext.eq_ignore_ascii_case("dmg")
-                                || ext.eq_ignore_ascii_case("appimage")
-                        });
+                    let is_installer =
+                        path.extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| {
+                                ext.eq_ignore_ascii_case("msi")
+                                    || ext.eq_ignore_ascii_case("dmg")
+                                    || ext.eq_ignore_ascii_case("appimage")
+                            });
                     if is_installer {
                         match updater::launch_msi(&path) {
                             Ok(()) => {

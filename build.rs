@@ -1,6 +1,5 @@
 use std::{
-    env,
-    fs,
+    env, fs,
     io::ErrorKind,
     path::PathBuf,
     process::{Command, Output},
@@ -16,7 +15,10 @@ fn find_windows_kit_rc() -> PathBuf {
         let Some(root) = env::var_os(root_var) else {
             continue;
         };
-        let bin_dir = PathBuf::from(root).join("Windows Kits").join("10").join("bin");
+        let bin_dir = PathBuf::from(root)
+            .join("Windows Kits")
+            .join("10")
+            .join("bin");
         let Ok(entries) = fs::read_dir(&bin_dir) else {
             continue;
         };
@@ -94,13 +96,15 @@ fn main() {
                 .arg(resource_script)
                 .output();
             match direct {
-                Err(error) if error.kind() == ErrorKind::NotFound => Command::new(find_windows_kit_rc())
-                    .current_dir(&manifest_dir)
-                    .arg("/nologo")
-                    .arg("/fo")
-                    .arg(&resource_file)
-                    .arg(resource_script)
-                    .output(),
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    Command::new(find_windows_kit_rc())
+                        .current_dir(&manifest_dir)
+                        .arg("/nologo")
+                        .arg("/fo")
+                        .arg(&resource_file)
+                        .arg(resource_script)
+                        .output()
+                }
                 other => other,
             }
         }

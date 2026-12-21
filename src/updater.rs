@@ -102,8 +102,7 @@ fn installed_version() -> Option<String> {
 
     let subkey = HSTRING::from(r"Software\RawSuiteStarStacker");
     let mut hkey = Default::default();
-    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, Some(0), KEY_READ, &mut hkey) }.is_err()
-    {
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, Some(0), KEY_READ, &mut hkey) }.is_err() {
         return None;
     }
     let name = HSTRING::from("InstallVersion");
@@ -242,10 +241,7 @@ fn fetch_latest_via_gh() -> Result<ReleaseInfo, String> {
         .output()
         .map_err(|error| format!("could not run `gh`: {error}"))?;
     if !output.status.success() {
-        return Err(format!(
-            "`gh api` exited with {}",
-            output.status
-        ));
+        return Err(format!("`gh api` exited with {}", output.status));
     }
     let body = String::from_utf8_lossy(&output.stdout);
     parse_latest_release(&body)
